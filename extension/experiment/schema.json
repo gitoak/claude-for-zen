@@ -9,8 +9,27 @@
         "async": true,
         "parameters": [
           { "name": "method", "type": "string" },
-          { "name": "params", "type": "object", "additionalProperties": { "type": "any" } }
+          { "name": "params", "type": "object", "additionalProperties": { "type": "any" } },
+          { "name": "who", "type": "object", "additionalProperties": { "type": "any" } }
         ]
+      },
+      {
+        "name": "endSession",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "client", "choices": [{ "type": "integer" }, { "type": "null" }] }]
+      },
+      {
+        "name": "takeTab",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "number", "type": "integer" }]
+      },
+      {
+        "name": "giveTab",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "number", "type": "integer" }]
       },
       { "name": "getState", "type": "function", "async": true, "parameters": [] },
       {

@@ -5,6 +5,7 @@ import signal
 import socket
 import time
 import unittest
+from pathlib import Path
 
 from harness import McpClient, ZenSession, serve_pages, wait_for
 
@@ -58,12 +59,30 @@ class ConnectionTests(unittest.TestCase):
         self.assertIn("workspaces", self.zen.ok("tabs_list"))
         self.assertEqual(len(self.zen.sockets()), 1)  # The old socket is cleaned up.
 
+    def test_helper_program_from_an_older_version(self):
+        program = Path(self.zen.env["HOME"]) / ".local/share/claude-for-zen/zen_bridge_host.py"
+        current = program.read_text()
+        self.assertIn('"client": client_number, ', current)
+
+        def restart(text):
+            program.write_text(text)
+            [path] = self.zen.sockets()
+            os.kill(int(path.stem), signal.SIGKILL)
+            wait_for(lambda: [entry for entry in self.zen.sockets() if entry != path], 10, "a new native host")
+        try:
+            restart(current.replace('"client": client_number, ', ""))
+            self.assertIn("run install.py again", self.zen.error("tabs_list"))
+        finally:
+            restart(current)
+        self.assertIn("workspaces", self.zen.ok("tabs_list"))
+
     def test_two_clients_at_the_same_time(self):
         other = McpClient(self.zen.env)
         try:
             tabs = [client("tab_open", url=self.page)[1]["id"] for client in (self.zen.call, other.call)]
             self.assertNotEqual(*tabs)
-            self.assertIn("Order form", other.call("page_text", tab=tabs[0])[1])
+            for client, tab in ((self.zen.mcp, tabs[0]), (other, tabs[1])):
+                self.assertIn("Order form", client.ok("page_text", tab=tab))
         finally:
             other.close()
         self.zen.ok("tab_close", tabs=tabs)

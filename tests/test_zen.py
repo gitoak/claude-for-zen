@@ -169,7 +169,7 @@ class PrivacyTests(PageCase):
         self.assertNotIn("private=1", str(self.zen.ok("tabs_list")))
         wait_for(lambda: "Form page" in str(self.zen.ok("tabs_list")), 10, "the page")
         tabs = [t for w in self.zen.ok("tabs_list")["workspaces"] for t in w["tabs"]]
-        [mine] = [t["id"] for t in tabs if not t.get("opened_by_you") and "form.html" in t["url"]]
+        [mine] = [t["id"] for t in tabs if not t.get("opened_by_claude") and "form.html" in t["url"]]
         self.assertNotIn("private=1", str(tabs))
         text, success, content = self.zen.call_and_answer("cancel", "tab_close", tabs=[mine, self.tab])
         self.assertIn("Form page", text)

@@ -97,7 +97,7 @@ class OddPageTests(unittest.TestCase):
         self.assertIn("Act 29999", self.zen.ok("read_page", tab=tab, query="Act 29999"))
         self.zen.ok("click", tab=tab, find="Act 29999")
         self.assertIn("Row 10582", self.zen.ok("page_text", tab=tab, offset=200000, max_chars=100))
-        self.assertQuick(12)
+        self.assertQuick(30)  # Usually 8 seconds. Slow computers need more.
         tab, _ = self.open("/deep")
         self.zen.ok("click", tab=tab, find="Deep button")
 

@@ -54,7 +54,7 @@ input[role="switch"]::before {
 input[role="switch"]:checked { border-color: AccentColor; background: AccentColor; }
 input[role="switch"]:checked::before { inset-inline: auto 0.125rem; background: AccentColorText; }
 
-ul { max-height: 16rem; padding: 0; overflow-y: auto; list-style: none; }
+ul { max-height: 20rem; padding: 0; overflow-y: auto; list-style: none; }
 li {
   display: flex;
   align-items: center;
@@ -63,6 +63,19 @@ li {
 }
 li div { flex: 1; min-width: 0; }
 .name { overflow-wrap: anywhere; }
+.agent { align-items: flex-start; }
+.agent::before {
+  content: "";
+  flex: none;
+  margin-top: 0.25rem;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: var(--agent);
+}
+.agent .name { font-weight: 600; }
+.agent-tab { margin-left: 0.3125rem; padding-left: 0.875rem; border-left: 2px solid var(--agent); }
+.agent-tab .name, .agent-tab .detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail { font-size: 0.8125rem; }
 
 button {

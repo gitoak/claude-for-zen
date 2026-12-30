@@ -47,6 +47,7 @@ class Host:
         self.write_lock = threading.Lock()
         self.pending = {}
         self.counter = 0
+        self.clients = 0
 
     def to_browser(self, message):
         data = json.dumps(message).encode()
@@ -67,19 +68,26 @@ class Host:
 
     def serve_client(self, conn):
         client = (conn, threading.Lock())
+        with self.lock:
+            self.clients += 1
+            number = self.clients  # Tells Zen which session a request comes from. Clients cannot choose it.
         try:
             with conn, conn.makefile("rb") as lines:
                 while line := lines.readline(MAX_LINE + 1):
                     if len(line) > MAX_LINE:
                         break
-                    self.handle_request(client, line)
+                    self.handle_request(client, number, line)
         except OSError:
             pass
         finally:
             with self.lock:
                 self.pending = {k: v for k, v in self.pending.items() if v[0] is not client}
+            try:
+                self.to_browser({"gone": number})
+            except OSError:
+                pass
 
-    def handle_request(self, client, line):
+    def handle_request(self, client, client_number, line):
         try:
             request = json.loads(line)
             request_id, method = request["id"], request["method"]
@@ -90,7 +98,10 @@ class Host:
             number = self.counter
             self.pending[number] = (client, request_id)
         try:
-            self.to_browser({"id": number, "method": method, "params": request.get("params") or {}})
+            self.to_browser({
+                "id": number, "method": method, "params": request.get("params") or {},
+                "client": client_number, "agent": request.get("agent") or {},
+            })
         except (ValueError, OSError) as error:
             with self.lock:
                 self.pending.pop(number, None)

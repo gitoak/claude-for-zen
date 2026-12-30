@@ -3,6 +3,8 @@ import { ToolError } from "./Errors.sys.mjs";
 
 const MAX_TEXT = 5000; // Typing sends real keys, which takes time.
 const MAX_VALUE = 200000;
+const MAX_CODE = 50000;
+const LONG = { value: MAX_VALUE, code: MAX_CODE };
 
 const isString = value => typeof value === "string" && value.length <= MAX_TEXT;
 const isBoolean = value => typeof value === "boolean";
@@ -24,6 +26,7 @@ const PARAMS = {
   select: isBoolean, interactive: isBoolean, replace: isBoolean, submit: isBoolean, essentials: isBoolean,
   pinned: isBoolean, collapsed: isBoolean, close_tabs: isBoolean, enabled: isBoolean,
   value: value => (typeof value === "string" && value.length <= MAX_VALUE) || isBoolean(value) || Number.isFinite(value),
+  code: value => typeof value === "string" && value.length <= MAX_CODE, reason: isString,
   steps: Array.isArray, chains: Array.isArray, when: isObject,
 };
 
@@ -32,7 +35,7 @@ export function checkParams(params) {
     if (!Object.hasOwn(PARAMS, name)) {
       throw new ToolError(`Unknown parameter: ${name}`);
     }
-    if (typeof value === "string" && value.length > (name === "value" ? MAX_VALUE : MAX_TEXT)) {
+    if (typeof value === "string" && value.length > (LONG[name] ?? MAX_TEXT)) {
       throw new ToolError(name === "text"
         ? `text can have ${MAX_TEXT} characters. For more, use form_input with value, or several steps.`
         : `${name} is too long.`);

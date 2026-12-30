@@ -2,6 +2,7 @@
 
 Nothing here touches the real Zen profile or the real home folder.
 """
+import concurrent.futures
 import ctypes
 import faulthandler
 import functools
@@ -31,6 +32,11 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def at_once(*calls):
+    with concurrent.futures.ThreadPoolExecutor(len(calls)) as pool:
+        return [job.result() for job in [pool.submit(call) for call in calls]]
 
 
 def wait_for(check, timeout=15, what="condition"):
@@ -110,6 +116,11 @@ class McpClient:
                 self.replies[reply["id"]] = reply
                 self.arrived.notify_all()
 
+    def notify(self, method, params):
+        with self.lock:
+            self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
+            self.process.stdin.flush()
+
     def request(self, method, params, timeout=60):
         with self.lock:
             self.number += 1
@@ -132,6 +143,18 @@ class McpClient:
             content, end = json.JSONDecoder().raw_decode(content)
             content["page"] = texts[0][end:].strip()
         return not result.get("isError"), (images[0], content) if images else content
+
+    def ok(self, tool, **arguments):
+        success, content = self.call(tool, **arguments)
+        if not success:
+            raise AssertionError(f"{tool} {arguments} failed: {content}")
+        return content
+
+    def error(self, tool, **arguments):
+        success, content = self.call(tool, **arguments)
+        if success:
+            raise AssertionError(f"{tool} {arguments} should have failed, got: {content}")
+        return content
 
     def close(self):
         self.process.stdin.close()
@@ -181,6 +204,9 @@ class ZenSession:
             "security.dialog_enable_delay": 0,
             "intl.locale.requested": language,
             SITE_PREF: json.dumps(list(allowed)),
+            # Zen's hints for new users lie over the page and would take the clicks of the user.
+            "zen.developer-mode.show-callout": False,
+            "zen.site-data-panel.show-callout": False,
             **({"xpinstall.signatures.required": False} if permanent else {}),
             **(prefs or {}),
         }
@@ -250,18 +276,17 @@ class ZenSession:
             raise AssertionError(f"{tool} {arguments} should have failed, got: {content}")
         return content
 
-    def is_asking(self):
-        return self.chrome("return !!window.gDialogBox?.isOpen")
+    def another_agent(self):
+        """A second Claude session with the same Zen."""
+        return McpClient(self.env)
 
-    def call_and_answer(self, button, tool, **arguments):
-        """Call a tool and press accept, cancel or extra1 in the question that Zen shows. Adds its text.
-
-        Marionette runs no scripts while a question is open, so the answer is prepared before.
-        """
+    def answer_next(self, button, delay=0):
+        """Press accept, cancel or extra1 in the next question. Marionette runs no scripts while one is open."""
         wait_for(lambda: not self.is_asking(), 5, "the last question to close")
         self.chrome("""
             const { setInterval, clearInterval } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
-            const button = arguments[0];
+            const [button, delay] = arguments;
+            let since = 0;
             const win = Services.wm.getMostRecentWindow("navigator:browser");
             win.testAnswered = null;
             const timer = setInterval(() => {
@@ -271,11 +296,94 @@ class ZenSession:
               if (dialog?.getButton?.(button)?.disabled !== false || !frame.document.getElementById("infoBody")?.textContent) {
                 return;
               }
+              since ||= Date.now();
+              if (Date.now() - since < delay * 1000) {
+                return;
+              }
               clearInterval(timer);
               win.testAnswered = frame.document.getElementById("infoBody").textContent;
               dialog.getButton(button).click();
             }, 50);
-        """, button)
+        """, button, delay)
+
+    def user_clicks(self, tab, selector=None):
+        """The user presses a key, or clicks an element. This goes through Zen's own window, not through the page."""
+        place = selector and self.chrome("""
+            const { extension } = WebExtensionPolicy.getByID("zen-bridge@claude-for-zen");
+            const { bridge } = extension.apiManager.getAPI("zenBridge", extension);
+            const { messageManager } = bridge.tabs.find(arguments[0]).linkedBrowser;
+            return new Promise(resolve => {
+              messageManager.addMessageListener("test:place", function listen({ data }) {
+                messageManager.removeMessageListener("test:place", listen);
+                resolve(data);
+              });
+              messageManager.loadFrameScript("data:,(" + encodeURIComponent(`selector => {
+                const box = content.document.querySelector(selector).getBoundingClientRect();
+                sendAsyncMessage("test:place", [box.x + box.width / 2, box.y + box.height / 2]);
+              }`) + ")(" + encodeURIComponent(JSON.stringify(arguments[1])) + ")", false);
+            });
+        """, tab, selector)
+        self.chrome("""
+            const { extension } = WebExtensionPolicy.getByID("zen-bridge@claude-for-zen");
+            const { bridge } = extension.apiManager.getAPI("zenBridge", extension);
+            const tab = bridge.tabs.find(arguments[0]);
+            const win = tab.documentGlobal;
+            const before = win.gBrowser.selectedTab;
+            win.gBrowser.selectedTab = tab;
+            const tools = { window: win, parent: win, _EU_Ci: Ci, _EU_Cc: Cc };
+            Services.scriptloader.loadSubScript("chrome://remote/content/external/EventUtils.js", tools);
+            if (arguments[1]) {
+              const area = tab.linkedBrowser.getBoundingClientRect();
+              const [x, y] = [area.x + arguments[1][0], area.y + arguments[1][1]];
+              let target = null;
+              const note = event => (target = event.target);
+              win.addEventListener("mousedown", note, { capture: true, mozSystemGroup: true });
+              return (async () => {
+                for (let i = 0; i < 40 && target !== tab.linkedBrowser; i++) {
+                  await new Promise(resolve => win.setTimeout(resolve, 50));
+                  tools.synthesizeMouseAtPoint(x, y, {}, win);
+                }
+                win.removeEventListener("mousedown", note, { capture: true, mozSystemGroup: true });
+                if (target !== tab.linkedBrowser) {
+                  throw new Error(`The click went to ${target?.localName}.${target?.className}`);
+                }
+              })();
+            }
+            tab.linkedBrowser.focus();
+            tools.synthesizeKey("KEY_Shift", {}, win);
+            win.gBrowser.selectedTab = before;
+        """, tab, place)
+
+    def in_page(self, tab, function):
+        """Run a function in the page's process. It gets the page's window."""
+        self.bridge("""
+            const { messageManager } = bridge.tabs.find(arguments[0]).linkedBrowser;
+            messageManager.loadFrameScript("data:,(" + encodeURIComponent(arguments[1]) + ")(content)", false);
+        """, tab, function)
+        time.sleep(0.2)
+
+    def user_types(self, tab, selector, text):
+        """The user puts the cursor into a field and types. This goes through Zen's own window."""
+        self.in_page(tab, f"window => window.document.querySelector({json.dumps(selector)}).focus()")
+        self.bridge("""
+            const tab = bridge.tabs.find(arguments[0]);
+            const win = tab.documentGlobal;
+            win.gBrowser.selectedTab = tab;
+            tab.linkedBrowser.focus();
+            const tools = { window: win, parent: win, _EU_Ci: Ci, _EU_Cc: Cc };
+            Services.scriptloader.loadSubScript("chrome://remote/content/external/EventUtils.js", tools);
+            for (const key of arguments[1]) {
+              tools.synthesizeKey(key, {}, win);
+            }
+        """, tab, text)
+        time.sleep(0.3)
+
+    def is_asking(self):
+        return self.chrome("return !!window.gDialogBox?.isOpen")
+
+    def call_and_answer(self, button, tool, **arguments):
+        """Call a tool and press accept, cancel or extra1 in the question that Zen shows. Adds its text."""
+        self.answer_next(button)
         success, content = self.call(tool, **arguments)
         text = wait_for(lambda: self.chrome("return window.testAnswered"), 5, f"a question, got {content}")
         return text, success, content
@@ -287,6 +395,33 @@ class ZenSession:
             const {{ bridge }} = extension.apiManager.getAPI("zenBridge", extension);
             {script}
         """, *args)
+
+    def menu(self, press=None):
+        """Open the menu of Zen Bridge in a tab, press the button with this label, and return its lines."""
+        return self.chrome("""
+            const { extension } = WebExtensionPolicy.getByID("zen-bridge@claude-for-zen");
+            const tab = gBrowser.addTab(extension.baseURI.resolve("popup/popup.html"), { triggeringPrincipal: extension.principal });
+            const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const code = press => {
+              const find = selector => [...content.document.querySelectorAll(selector)];
+              const button = find("li button").find(entry => entry.getAttribute("aria-label") === press);
+              button?.click();
+              content.setTimeout(() => sendAsyncMessage("menu", { missing: !!press && !button, lines: find("li").map(item =>
+                [...item.querySelectorAll(".name, .detail, button")].map(part => part.textContent).join(" | ")) }), 500);
+            };
+            return (async () => {
+              try {
+                await wait(700);
+                const { messageManager } = tab.linkedBrowser;
+                const reply = new Promise(resolve => messageManager.addMessageListener("menu", ({ data }) => resolve(data)));
+                messageManager.loadFrameScript(`data:,(${encodeURIComponent(code)})(${encodeURIComponent(JSON.stringify(arguments[0]))})`, false);
+                const { missing, lines } = await reply;
+                return missing ? null : lines;
+              } finally {
+                gBrowser.removeTab(tab);
+              }
+            })();
+        """, press)
 
     def forget(self, origin):
         self.bridge("bridge.sites.forget(arguments[0])", origin)

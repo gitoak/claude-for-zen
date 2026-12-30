@@ -1,10 +1,14 @@
-/* Marks the tab that Claude is working in. */
+/* Shows which agent a tab belongs to, and where it is working right now. */
+.tabbrowser-tab[zen-bridge-agent] .tab-background {
+  box-shadow: inset 3px 0 0 var(--zen-bridge-color);
+}
+
 .browserSidebarContainer[zen-bridge-active] {
-  outline: 2px solid var(--zen-primary-color, AccentColor);
+  outline: 2px solid var(--zen-bridge-color, #d97757);
   outline-offset: -2px;
 }
 
 .tabbrowser-tab[zen-bridge-active] .tab-background {
-  outline: 1px solid var(--zen-primary-color, AccentColor);
+  outline: 1px solid var(--zen-bridge-color, #d97757);
   outline-offset: -1px;
 }

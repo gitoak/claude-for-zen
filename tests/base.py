@@ -7,13 +7,14 @@ from harness import ZenSession, serve_pages
 
 class PageCase(unittest.TestCase):
     page = "form.html"
+    prefs = None
 
     @classmethod
     def setUpClass(cls):
         cls.server = serve_pages()
         port = cls.server.server_address[1]
         cls.site, cls.other_site = f"http://127.0.0.1:{port}", f"http://localhost:{port}"
-        cls.zen = ZenSession(allowed=[cls.site])
+        cls.zen = ZenSession(allowed=[cls.site], prefs=cls.prefs)
 
     @classmethod
     def tearDownClass(cls):

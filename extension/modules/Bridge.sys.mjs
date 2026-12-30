@@ -1,4 +1,6 @@
 /** Takes requests from the native host and runs actions of a fixed list, one at a time or as a chain. */
+import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import { Agents } from "./Agents.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
 import { Pages, parseUrl } from "./Pages.sys.mjs";
 import { Sites } from "./Sites.sys.mjs";
@@ -13,28 +15,62 @@ const AlertNotification = Components.Constructor(
 
 const PAUSED_PREF = "extensions.zenBridge.paused";
 const MAX_STEPS = 50;
+/** Zen may get stuck in one change. The next one does not wait longer than this. */
+const MAX_CHANGE = 10000;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Actions that work on one tab. In a chain they use the tab of the step before. */
 const TAB_ACTIONS = new Set([
   "tab_select", "navigate", "read_page", "page_text", "screenshot", "click", "hover", "type", "key", "scroll",
-  "form_input", "wait_for", "trigger_create",
+  "form_input", "wait_for", "trigger_create", "run_js", "tab_request",
 ]);
+/** While one of these works in a tab, no other call may change the same tab. */
+const CHANGING = new Set(["navigate", "click", "hover", "type", "key", "scroll", "form_input", "run_js", "tab_close"]);
+/** These change Zen's own structure in several steps, so they run one after the other. */
+const ONE_AT_A_TIME = new Set([
+  "workspace_create", "workspace_select", "workspace_edit", "folder_create", "folder_edit", "tabs_move", "split_view",
+  "compact_mode",
+]);
+/** These show the user something else, so they wait while the user clicks or types. */
+const COMES_TO_FRONT = {
+  tab_select: () => true, workspace_select: () => true, split_view: () => true, glance: () => true,
+  tab_open: ({ select }) => select === true, workspace_create: ({ select }) => select !== false,
+};
 /** Nobody can answer questions when a trigger runs, so these are left out. */
 const NOT_IN_TRIGGERS = new Set([
   "workspace_delete", "folder_delete", "screenshot", "tabs_list", "trigger_create", "trigger_list", "trigger_delete",
+  "run_js", "tab_request", "tab_release", "agents_list",
 ]);
 /** Text that Claude wants to write must not be mistaken for a reference to a step. */
-const LITERAL = new Set(["text", "value", "gone", "find", "query"]);
+const LITERAL = new Set(["text", "value", "gone", "find", "query", "code", "reason"]);
 
 export class Bridge {
+  /** Calls of agents by the number that their session gave them, so that they can be cancelled. */
+  #running = new Map();
   #paused = Services.prefs.getBoolPref(PAUSED_PREF, false);
 
   /** Every action that can be asked for. Nothing else is reachable. */
   #actions = {
-    tabs_list: async () => {
+    tabs_list: async (_, ctx) => {
       await this.pages.checkTitles();
-      return this.zen.overview();
+      const usedBy = tab => {
+        const owner = this.agents.ownerOf(this.tabs.numberOf(tab));
+        return owner && (owner === ctx.agent ? "you" : owner.name);
+      };
+      return { you: ctx.agent.name, ...(await this.zen.overview(usedBy)) };
     },
+    agents_list: async (_, ctx) => {
+      await this.pages.checkTitles();
+      return this.#listAgents(ctx);
+    },
+    tab_request: (params, ctx) => this.#requestTab(params, ctx),
+    tab_release: ({ tabs }, ctx) => {
+      const released = tabs ?? this.agents.tabsOf(ctx.agent);
+      released.forEach(number => this.agents.release(number, ctx.agent));
+      return { released };
+    },
+    run_js: (params, ctx) => this.pages.runScript(params, ctx),
     tab_open: (params, ctx) => this.pages.open(params, ctx, this.zen),
     tab_close: (params, ctx) => this.zen.tabClose(params, ctx),
     tab_select: params => this.pages.select(params),
@@ -51,14 +87,14 @@ export class Bridge {
     wait_for: (params, ctx) => this.#waitFor(params, ctx),
     run_steps: (params, ctx) => this.#runSteps(params, ctx),
     trigger_create: (params, ctx) => this.#createTrigger(params, ctx),
-    trigger_list: () => this.triggers.list(),
-    trigger_delete: ({ trigger }) => this.triggers.remove(trigger),
+    trigger_list: (_, ctx) => this.triggers.list(ctx.agent),
+    trigger_delete: ({ trigger }, ctx) => this.triggers.remove(trigger, ctx.agent),
     tabs_move: params => this.zen.tabsMove(params),
-    workspace_create: params => this.zen.workspaceCreate(params),
-    workspace_select: params => this.zen.workspaceSelect(params),
+    workspace_create: (params, ctx) => this.zen.workspaceCreate(params, ctx),
+    workspace_select: (params, ctx) => this.zen.workspaceSelect(params, ctx),
     workspace_edit: params => this.zen.workspaceEdit(params),
     workspace_delete: (params, ctx) => this.zen.workspaceDelete(params, ctx),
-    folder_create: params => this.zen.folderCreate(params),
+    folder_create: (params, ctx) => this.zen.folderCreate(params, ctx),
     folder_edit: params => this.zen.folderEdit(params),
     folder_delete: (params, ctx) => this.zen.folderDelete(params, ctx),
     split_view: params => this.zen.splitView(params),
@@ -71,10 +107,17 @@ export class Bridge {
     this.text = text;
     this.tabs = new Tabs();
     this.sites = new Sites(text);
-    this.zen = new Zen({ tabs: this.tabs, sites: this.sites, text });
-    this.pages = new Pages({ host, tabs: this.tabs, sites: this.sites, text });
+    this.scripts = new Sites(text, { pref: "extensions.zenBridge.scriptSites", messages: "script" });
+    this.agents = new Agents({
+      isWatched: number => this.triggers.active.some(trigger => trigger.tab === number),
+      onChange: (number, agent) => this.pages.mark(number, agent),
+    });
+    const parts = { tabs: this.tabs, sites: this.sites, scripts: this.scripts, agents: this.agents, text };
+    this.zen = new Zen(parts);
+    this.pages = new Pages({ host, ...parts });
     this.triggers = new Triggers({
       pages: this.pages,
+      agents: this.agents,
       runSteps: (params, ctx) => this.#runSteps(params, ctx),
       isPaused: () => this.#paused,
     });
@@ -86,7 +129,24 @@ export class Bridge {
   }
 
   get state() {
-    return { paused: this.#paused, sites: this.sites.list(), triggers: this.triggers.summary() };
+    const { agents, taken } = this.agents.list(number => this.#describe(number));
+    return {
+      paused: this.#paused, sites: this.sites.list(), scripts: this.scripts.list(), triggers: this.triggers.summary(),
+      agents, taken,
+    };
+  }
+
+  forgetSite(origin) {
+    this.sites.forget(origin);
+    this.scripts.forget(origin);
+  }
+
+  #describe(number) {
+    try {
+      return this.tabs.describe(this.tabs.find(number));
+    } catch {
+      return null;
+    }
   }
 
   setPaused(paused) {
@@ -94,13 +154,31 @@ export class Bridge {
     Services.prefs.setBoolPref(PAUSED_PREF, paused);
   }
 
-  /** Returns { result } or { error }. */
-  async call(method, params) {
+  /** Returns { result } or { error }. `who` comes from the host program and tells which agent is calling. */
+  async call(method, params, { client, agent: names } = {}) {
+    if (client === undefined) {
+      return { error: "The helper program is older than the Zen Bridge extension. Ask the user to run install.py again and to restart Zen." };
+    }
+    const id = `${client}/${names?.call}`;
+    if (method === "cancel") {
+      const running = this.#running.get(`${client}/${params.call}`);
+      return { result: { cancelled: !!(running && (running.stopped = true)) } };
+    }
+    let call;
     try {
-      const result = format(await this.#perform(method, params, { ask: true }));
-      return { result: this.#withNews(result) };
+      this.pages.watchUser();
+      const agent = this.agents.get(client, names ?? {});
+      call = this.agents.begin(agent, method);
+      this.#running.set(id, call);
+      const result = format(await this.#perform(method, params, { ask: true, agent, call }));
+      return { result: this.#withNews(result, agent) };
     } catch (error) {
-      return { error: explain(error) };
+      return { error: call ? this.#withNews(explain(error), call.agent) : explain(error) };
+    } finally {
+      if (call) {
+        this.#running.delete(id);
+        this.agents.finish(call);
+      }
     }
   }
 
@@ -117,11 +195,60 @@ export class Bridge {
     if (TAB_ACTIONS.has(method) && params.tab === undefined && params.trigger === undefined) {
       throw new ToolError("Give the tab.");
     }
-    return this.#actions[method](params, ctx);
+    this.agents.goOn(ctx.call);
+    if (COMES_TO_FRONT[method]?.(params)) {
+      await this.agents.screen(ctx.call);
+    }
+    if (ONE_AT_A_TIME.has(method)) {
+      (params.tabs ?? []).forEach(number => this.agents.check(number, ctx.agent));
+      const before = Promise.race([this.#lastChange.catch(() => {}), sleep(MAX_CHANGE)]);
+      const change = before.then(() => this.#actions[method](params, ctx));
+      this.#lastChange = change;
+      return change;
+    }
+    return this.#inTabs(method, params, ctx, () => this.#actions[method](params, ctx));
   }
 
-  #withNews(result) {
-    const news = this.triggers.takeNews();
+  /** Makes sure that the tabs of an action belong to its agent, and that nobody else works in them meanwhile. */
+  async #inTabs(method, params, ctx, action) {
+    const { agents } = this;
+    if (method === "tab_request" || params.trigger !== undefined) {
+      return action();
+    }
+    if (method === "tab_close") {
+      for (const number of params.tabs ?? []) {
+        this.tabs.find(number);
+        await agents.turn(number, ctx.call);
+      }
+      return action();
+    }
+    if (!TAB_ACTIONS.has(method)) {
+      return action();
+    }
+    const number = this.tabs.numberOf(this.tabs.find(params.tab));
+    const isNew = agents.claim(number, ctx.agent);
+    try {
+      if (CHANGING.has(method)) {
+        await agents.turn(number, ctx.call);
+      } else if (method === "wait_for") {
+        agents.letGo(ctx.call); // Waiting is for others to act, for example a trigger.
+      }
+      agents.noteUse(number, ctx.agent);
+      return await action();
+    } catch (error) {
+      if (isNew && agents.ownerOf(number) === ctx.agent) {
+        agents.release(number, ctx.agent); // For example because the user does not allow the site.
+      }
+      throw error;
+    } finally {
+      agents.noteUse(number, ctx.agent);
+    }
+  }
+
+  #lastChange = Promise.resolve();
+
+  #withNews(result, agent) {
+    const news = this.agents.takeNews(agent);
     if (!news.length) {
       return result;
     }
@@ -142,7 +269,14 @@ export class Bridge {
     if (lists.flat().length > MAX_STEPS) {
       throw new ToolError(`A call can have ${MAX_STEPS} steps.`);
     }
-    const results = await Promise.all(lists.map(list => this.#chain(list, tab, ctx)));
+    const results = await Promise.all(lists.map(async list => {
+      const call = this.agents.part(ctx.call); // Chains can wait for each other when they need the same tab.
+      try {
+        return await this.#chain(list, tab, { ...ctx, call });
+      } finally {
+        this.agents.letGo(call);
+      }
+    }));
     const text = results.map((result, i) => (chains ? `Chain ${i + 1}\n${result.text}` : result.text)).join("\n\n");
     const images = results.flatMap(result => result.images);
     return images.length ? { text, images } : text;
@@ -200,12 +334,15 @@ export class Bridge {
     }
     const last = steps.at(-1).do;
     if (current !== undefined && !ctx.unattended && (failed || !["read_page", "page_text", "screenshot"].includes(last))) {
-      lines.push("", await this.#pageNews(current));
+      lines.push("", await this.#pageNews(current, ctx));
     }
     return { text: lines.join("\n"), images };
   }
 
-  async #pageNews(number) {
+  async #pageNews(number, { agent }) {
+    if (this.agents.ownerOf(number) !== agent) {
+      return ""; // Released, or it never belonged to this agent.
+    }
     try {
       const tab = this.tabs.find(number);
       return tab.linkedPanel && !tab.hasAttribute("pending") ? `Tab ${number}: ${await this.pages.news(tab)}` : "";
@@ -219,9 +356,10 @@ export class Bridge {
   async #waitFor(params, ctx) {
     const { trigger, seconds = 15 } = params;
     if (trigger !== undefined) {
-      return this.triggers.next(trigger, seconds);
+      this.agents.letGo(ctx.call); // The trigger may need the tab that this chain works in.
+      return this.triggers.next(trigger, seconds, ctx);
     }
-    return this.pages.waitFor(params, ctx, () => this.#paused);
+    return this.pages.waitFor(params, ctx, () => this.#paused || ctx.call.stopped);
   }
 
   async #createTrigger(params, ctx) {
@@ -243,6 +381,36 @@ export class Bridge {
     return this.triggers.create(params, ctx);
   }
 
+  // Agents
+
+  #listAgents(ctx) {
+    const { agents, taken } = this.agents.list(number => this.#describe(number));
+    return {
+      you: ctx.agent.name,
+      agents: agents.map(({ color: _, gone, busy, asks, ...agent }) => ({
+        ...agent,
+        ...(agent.id === ctx.agent.id ? { you: true } : {}),
+        ...(gone ? { ended: true } : {}),
+        ...(busy && agent.id !== ctx.agent.id ? { working: true } : {}),
+        ...(asks.length ? { asks_for: asks } : {}),
+      })),
+      ...(taken.length ? { taken_by_user: taken.map(tab => tab.id) } : {}),
+    };
+  }
+
+  async #requestTab({ tab: number, reason, seconds = 30 }, ctx) {
+    const tab = this.tabs.find(number);
+    const askUser = (kind, owner) => {
+      const texts = kind === "user"
+        ? this.text("requestUser", tab.label.slice(0, 80), oneLine(reason))
+        : this.text("requestAgent", tab.label.slice(0, 80), owner.name, ctx.agent.name, oneLine(reason));
+      return this.sites.confirm(tab.documentGlobal, `request ${kind} ${number}`, texts, {
+        ...ctx, title: "requestTitle", yes: "requestYes", no: "requestNo",
+      });
+    };
+    return this.agents.request({ tab: number, reason, seconds }, ctx.call, askUser);
+  }
+
   /** Only for steps, mainly those of triggers. */
   #notify({ text }) {
     const alert = new AlertNotification({ title: this.text("name"), text: (text ?? "").slice(0, 300) });
@@ -252,12 +420,12 @@ export class Bridge {
 
   async #glance({ action, url }, ctx) {
     if (action !== "open") {
-      return this.zen.glanceAction(action);
+      return this.zen.glanceAction(action, ctx);
     }
     const uri = parseUrl(url);
     await this.pages.allow(uri, await this.tabs.mainWindow(), ctx);
     const tab = await this.zen.glanceOpen(uri);
-    this.tabs.markOwn(tab);
+    this.pages.take(tab, ctx);
     return this.tabs.describe(tab);
   }
 }
@@ -284,6 +452,8 @@ function fill(params, ids) {
       .map(([key, value]) => [key, Array.isArray(value) ? value.filter(entry => entry !== undefined) : value])
   );
 }
+
+const oneLine = text => text.replace(/\s+/g, " ").trim().slice(0, 200);
 
 /** Zen's own facts as JSON, followed by text from the page, if there is any. */
 function format(result) {

@@ -109,7 +109,7 @@ export class Tabs {
     const flags = {
       selected: tab.selected,
       unloaded: tab.hasAttribute("pending"),
-      opened_by_you: this.isOwn(tab),
+      opened_by_claude: this.isOwn(tab),
       glance: tab.hasAttribute("zen-glance-tab"),
     };
     for (const [name, value] of Object.entries(flags)) {

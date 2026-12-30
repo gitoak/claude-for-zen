@@ -27,7 +27,7 @@ class PackageTests(unittest.TestCase):
         bridge, params = self.read("extension/modules/Bridge.sys.mjs"), self.read("extension/modules/Params.sys.mjs")
         for tool in tools.TOOLS:
             self.assertRegex(bridge, rf"\n    {tool['name']}: ")
-            for name in tool["inputSchema"]["properties"]:
+            for name in set(tool["inputSchema"]["properties"]) - {"agent"}:  # The MCP server handles that one.
                 self.assertRegex(params, rf"\b{name}: ", f"{tool['name']}.{name}")
 
     def test_translations(self):

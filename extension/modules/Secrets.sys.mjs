@@ -101,10 +101,17 @@ export function labelsOf(field) {
 /** What a field holds, whether it is an input or an editable part of the page. */
 export const contentOf = field => field.value ?? field.textContent ?? "";
 
+/** Fields that were secret when a script came to the page. It could take away what shows that. */
+const marked = new WeakSet();
+export const markSecret = field => marked.add(field);
+
 /** True for fields whose content Claude may neither see nor set. */
 export function isSecret(element) {
   if (!element) {
     return false;
+  }
+  if (marked.has(element)) {
+    return true;
   }
   const isInput = element.localName === "input";
   const tokens = (element.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);

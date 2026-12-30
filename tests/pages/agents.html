@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Work page</title>
+<style>body{font:16px sans-serif;margin:20px} button{height:30px}</style>
+<label>Text <input id="text"></label>
+<button onclick="n++; count.textContent='Count '+n">Add one</button>
+<button onclick="count.textContent='Paid'">Pay now</button>
+<button onclick="setTimeout(()=>{state.textContent='Ready'},300)">Start</button>
+<a href="agents.html?second" target="_blank">New tab</a>
+<p id="count">Count 0</p><p id="status">Waiting</p>
+<iframe title="Inner" src="frame.html" width="300" height="80"></iframe>
+<script>var n=0; const count=document.getElementById('count'), state=document.getElementById("status");</script></html>

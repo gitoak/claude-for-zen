@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Runs the tests, each group in its own Zen. Usage: run.py [part of a test name ...]"""
 import concurrent.futures
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-JOBS = 6
+JOBS = int(os.environ.get("JOBS", 6))
 GROUP = 4
 
 

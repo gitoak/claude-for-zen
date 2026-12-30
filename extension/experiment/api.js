@@ -31,10 +31,13 @@ this.zenBridge = class extends ExtensionAPI {
     const { bridge } = this;
     return {
       zenBridge: {
-        call: (method, params) => bridge.call(method, params),
+        call: (method, params, who) => bridge.call(method, params, who),
+        endSession: async client => bridge.agents.end(client),
         getState: async () => bridge.state,
         setPaused: async paused => bridge.setPaused(paused),
-        forgetSite: async origin => bridge.sites.forget(origin),
+        forgetSite: async origin => bridge.forgetSite(origin),
+        takeTab: async number => bridge.agents.take(number),
+        giveTab: async number => bridge.agents.giveBack(number),
         removeTrigger: async id => void bridge.triggers.remove(id),
       },
     };

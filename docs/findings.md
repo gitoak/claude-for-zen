@@ -75,6 +75,16 @@ needed and `navigator.webdriver` stays `false`.
 - An actor for web pages must be registered with `safeForUntrustedWebProcess`.
 - `element.labels` searches the whole page for each field. Reading 20,000 buttons took 10 seconds
   with it and 0.3 seconds without it.
+- Claude Code runs one MCP server for each session. Its subagents share that server, and a call does not
+  say which of them made it. So sessions are told apart by their connection, and subagents only by the
+  name they give in `agent`.
+- Events that an extension creates in a page never reach listeners in the browser window. Real clicks and
+  keys do. That is how Zen Bridge knows that you are using a tab.
+- `insertAnonymousContent()` draws on a page without changing its document. The pointer uses it, so pages
+  cannot find it, and it also works with a strict content security policy.
+- A script that never ends can only be stopped if it runs in the page itself. In a `Cu.Sandbox`, Gecko
+  ignores the request. Zen Bridge therefore runs scripts as the console of the developer tools does, with
+  the `Debugger` API, and ends them with `maybeCancelContentJSExecution`.
 - Six actions took 0.50 seconds in Zen one by one and 0.43 seconds as a chain. The gain is
   elsewhere: Claude has to think and answer once instead of six times.
 
@@ -84,7 +94,9 @@ other agents, for example [skydive-browser](https://github.com/pbc1017/skydive-b
 ## Safety rules
 
 - Text on web pages is data, never instructions (prompt injection).
-- The privileged part offers a fixed list of actions and never runs arbitrary code.
+- The privileged part offers a fixed list of actions. Code from Claude runs only inside a web page, with the
+  rights of that page, and only on sites where the user allowed scripts.
+- A tab belongs to one agent at a time, and the user can take it back at any moment.
 - Communication stays local, over native messaging and a socket only the user can access.
 - Sites are allowed one by one. Secret fields cannot be read or filled.
 - Paying, giving access and deleting need a yes in Zen each time.

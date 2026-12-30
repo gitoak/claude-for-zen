@@ -1,9 +1,10 @@
 /**
  * Runs in the page's process. Reads a page and sends it real mouse and key events.
- * It only accepts the messages listed in receiveMessage and never runs code it is given.
+ * It only accepts the messages listed in #answer. Code from Claude runs with the rights of the page, never more.
  */
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
-import { SECRET_MESSAGE, contentOf, forgetLabels, hasConsequences, isSecret, labelsOf, redact } from "./Secrets.sys.mjs";
+import { Cursor } from "./Cursor.sys.mjs";
+import { SECRET_MESSAGE, contentOf, forgetLabels, hasConsequences, isSecret, labelsOf, markSecret, redact } from "./Secrets.sys.mjs";
 
 const MAX_NAME = 120;
 const MAX_VALUE = 200;
@@ -47,6 +48,22 @@ const CLICK_TARGETS = ["button", "a", "summary", "select", "[onclick]", "input:i
 const MAX_BUTTON_TEXT = 60;
 /** Links are often headlines. Only short ones can be a button in disguise. */
 const MAX_LINK_TEXT = 40;
+/** Events that a script can send by itself to press something. */
+const PRESS_EVENTS = [
+  "click", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "submit",
+];
+const GUARDED_EVENTS = [...PRESS_EVENTS, "keydown"];
+/** Events that carry what the user puts into a field. */
+const TYPING_EVENTS = [
+  "keydown", "keypress", "keyup", "beforeinput", "input", "paste", "drop", "compositionstart", "compositionupdate", "compositionend",
+];
+const GUARD_OPTIONS = { capture: true, wantUntrusted: true };
+/** For this long after a real click, what the page does counts as its answer to that click. Shorter while a script runs. */
+const REACTION_TIME = 10000;
+const REACTION_TIME_IN_SCRIPT = 1000;
+const TAINTED =
+  "A script of yours has run on this page, and now there is a password or code on it. Load the page again with navigate, then go on without a script.";
+const MAX_LOGS = 100;
 const QUIET_TIME = 60;
 const MAX_SETTLE = 2000;
 const KEY_NAMES = {
@@ -120,11 +137,37 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   #hasActed = false;
   /** What the user has agreed to. Used up by the first button that it is needed for. */
   #agreed = null;
+  #cursor = new Cursor();
+  /** Name and colour for the pointer, as given with the request. */
+  #look = {};
+  /** Set as soon as Claude has run a script here, or in a document that can reach this one. */
+  #guard = null;
+  #guardTyping = null;
+  #outside = null;
+  /** What to tell the user on the page, in their language. */
+  #notices = {};
+  /** Buttons that were not pressed because the user has to agree first. */
+  #stopped = new Set();
+  /** Whether something secret was typed after a script had run. */
+  #sawSecret = false;
+  #hasScript = false;
+  #isActing = false;
+  /** When the user last clicked or pressed a key here. */
+  #lastReal = 0;
 
   async receiveMessage(message) {
     const reply = await this.#answer(message);
     const { title } = this.document;
-    return title && hide(title) !== title ? { ...reply, secretTitle: title.trim() } : reply;
+    const isSecretTitle = title && (hide(title) !== title || (this.#guard && this.#sawSecret));
+    return isSecretTitle ? { ...reply, secretTitle: title.trim() } : reply;
+  }
+
+  didDestroy() {
+    this.#cursor.stop();
+    if (this.#guard) {
+      GUARDED_EVENTS.forEach(type => this.#outside.removeEventListener(type, this.#guard, GUARD_OPTIONS));
+      TYPING_EVENTS.forEach(type => this.#outside.removeEventListener(type, this.#guardTyping, GUARD_OPTIONS));
+    }
   }
 
   async #answer({ name, data }) {
@@ -133,7 +176,16 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       this.#rememberSecrets();
       this.#hasActed = false;
       this.#agreed = data?.agreed ?? null;
-      if (["click", "type", "key", "set"].includes(name)) {
+      this.#look = data?.look ?? this.#look;
+      // A script could have left something behind that notes what the user types.
+      if (this.#guard && this.#hasSecret()) {
+        this.#close();
+      }
+      if (this.#guard && this.#sawSecret && !["settle", "viewport"].includes(name)) {
+        throw new PageError(TAINTED);
+      }
+      this.#isActing = ["click", "hover", "type", "key", "set"].includes(name);
+      if (this.#isActing) {
         this.#known = new Set(this.#requests());
       }
       switch (name) {
@@ -151,6 +203,10 @@ export class ZenBridgePageChild extends JSWindowActorChild {
         case "key": return { value: this.#key(data) };
         case "scroll": return { value: this.#scroll(data) };
         case "set": return { value: this.#set(data) };
+        case "hasSecret": return { value: this.#hasSecret() };
+        case "hidePointer": return { value: this.#cursor.hide() };
+        case "expectScript": return { value: this.#expectScript(data) };
+        case "script": return { value: await this.#script(data) };
         default: return { error: `Unknown page action: ${name}` };
       }
     } catch (error) {
@@ -161,6 +217,8 @@ export class ZenBridgePageChild extends JSWindowActorChild {
         console.error(error);
       }
       return { error: error.message };
+    } finally {
+      this.#isActing = false;
     }
   }
 
@@ -207,15 +265,30 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     return pages.join("\n\n");
   }
 
-  #rememberSecrets(root = this.document) {
+  /** All secret fields, also those inside of components. */
+  #secretFields(root = this.document, found = []) {
     for (const element of root.querySelectorAll("*")) {
       if (element.openOrClosedShadowRoot && !NATIVE_FIELDS.has(element.tagName)) {
-        this.#rememberSecrets(element.openOrClosedShadowRoot);
+        this.#secretFields(element.openOrClosedShadowRoot, found);
       }
-      if (isSecret(element) && element.matches(FIELDS)) {
-        rememberSecret(element);
+      if (element.matches(FIELDS) && isSecret(element)) {
+        found.push(element);
       }
     }
+    return found;
+  }
+
+  #rememberSecrets() {
+    for (const field of this.#secretFields()) {
+      rememberSecret(field);
+      if (this.#guard) {
+        markSecret(field);
+      }
+    }
+  }
+
+  #hasSecret() {
+    return this.#secretFields().some(field => contentOf(field));
   }
 
   // Reading
@@ -600,6 +673,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
 
   /** Where the screenshot has to be blacked out, and where the frames are. */
   #secrets() {
+    this.#cursor.hide(); // A picture for Claude shows only the page.
     const boxes = [];
     const frames = [];
     const add = (list, box, more) => {
@@ -719,6 +793,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     }
     const frame = frameOf(element);
     if (frame) {
+      this.#cursor.hide(); // It goes on in the frame.
       const box = element.getBoundingClientRect();
       const style = this.#win.getComputedStyle(element);
       return {
@@ -772,6 +847,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   }
 
   #mouse({ x, y }, event) {
+    this.#showCursor({ x, y }, !event.type || event.type === "mousedown");
     this.#events.synthesizeMouseAtPoint(x, y, event, this.#win);
   }
 
@@ -846,8 +922,11 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (key === " " || field.localName !== "input" || !field.form) {
       return null;
     }
+    return this.#defaultButton(field.form);
+  }
+
+  #defaultButton(form) {
     // form.elements leaves out image buttons.
-    const { form } = field;
     const buttons = "button, input[type=submit], input[type=image]";
     const isSubmit = entry => entry.form === form && ["submit", "image"].includes(entry.type);
     return [...form.getRootNode().querySelectorAll(buttons)].find(isSubmit) ?? null;
@@ -858,8 +937,27 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (target.frame) {
       return target;
     }
-    this.#events.synthesizeMouseAtPoint(target.x, target.y, { type: "mousemove" }, this.#win);
+    this.#mouse(target, { type: "mousemove" });
     return { done: true };
+  }
+
+  #showCursor(point, isPress = false) {
+    try {
+      this.#cursor.show(this.document, point, this.#look, isPress);
+    } catch (error) {
+      console.error(error); // Only a picture for the user. What Claude does must not fail because of it.
+    }
+  }
+
+  /** Points at an element that is used without the mouse, if it is in view. */
+  #pointAt(element, isPress = false) {
+    const box = element?.nodeType === 1 && element !== this.#root ? element.getBoundingClientRect() : null;
+    if (box?.width && box.height) {
+      const [x, y] = [box.x + Math.min(box.width / 2, 200), box.y + box.height / 2];
+      if (x >= 0 && y >= 0 && x <= this.#win.innerWidth && y <= this.#win.innerHeight) {
+        this.#showCursor({ x, y }, isPress);
+      }
+    }
   }
 
   get #focused() {
@@ -942,6 +1040,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (field.disabled || field.readOnly) {
       throw new PageError(LOCKED_FIELD);
     }
+    this.#pointAt(field);
     const lines = text.replace(/\r\n?/g, "\n");
     if (submit || lines.includes("\n")) {
       const button = this.#pressedBy("Enter", field);
@@ -1007,6 +1106,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (modifiers.altKey && key.length === 1) {
       throw new PageError("Shortcuts with alt can press buttons of the page. Use click instead.");
     }
+    this.#pointAt(this.#focused);
     for (let i = 0; i < repeat; i++) {
       if (this.#press(key, modifiers)) {
         break; // The user agreed to one press, not to several.
@@ -1058,6 +1158,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (element.disabled || element.readOnly) {
       throw new PageError(LOCKED_FIELD);
     }
+    this.#pointAt(element, true);
     if (element.localName === "select") {
       const wanted = String(value);
       const options = [...element.options];
@@ -1100,7 +1201,194 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     }
     throw new PageError("This is not a form field. Use click or type.");
   }
+
+  // Scripts
+
+  /**
+   * A script can leave something behind, so until this document goes, it takes no passwords or codes from the user,
+   * and buttons that need the user's agreement only react to real clicks.
+   */
+  #expectScript({ notices } = {}) {
+    this.#notices = notices ?? this.#notices;
+    if (!this.#guard) {
+      this.#guard = event => this.#guardPress(event);
+      this.#guardTyping = event => this.#guardSecret(event);
+      this.#outside = this.docShell.chromeEventHandler;
+      GUARDED_EVENTS.forEach(type => this.#outside.addEventListener(type, this.#guard, GUARD_OPTIONS));
+      TYPING_EVENTS.forEach(type => this.#outside.addEventListener(type, this.#guardTyping, GUARD_OPTIONS));
+      this.#rememberSecrets();
+    }
+    return { done: true };
+  }
+
+  /** Something secret is here after all, for example from a password manager. Claude is out until the page is loaded again. */
+  #close() {
+    if (!this.#sawSecret) {
+      this.#sawSecret = true;
+      this.sendAsyncMessage("sawSecret");
+    }
+  }
+
+  /** Comes before the page's own listeners, so neither the page nor what a script left there gets to know the key. */
+  #guardSecret(event) {
+    const field = event.composedTarget ?? event.target;
+    if (field?.nodeType !== 1 || !isSecret(field)) {
+      return;
+    }
+    if (event.type === "input") {
+      this.#close();
+      return;
+    }
+    if (!event.isTrusted) {
+      return;
+    }
+    const isKey = event.type.startsWith("key");
+    const isShortcut = isKey && ([...event.key].length !== 1 || event.metaKey || (event.ctrlKey && !event.altKey));
+    if (isShortcut || event.inputType?.startsWith("delete")) {
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    this.#notify(field, this.#notices.secret);
+  }
+
+  /** Tells the user on the page why something did not work. */
+  #notify(element, text) {
+    if (text && element.isConnected) {
+      this.#cursor.notify(this.document, element.getBoundingClientRect(), text);
+    }
+  }
+
+  /** Runs code in the page itself, as Zen's console does, with the rights of the page. */
+  async #script({ code, seconds }) {
+    if (this.#hasSecret()) {
+      throw new PageError("Scripts cannot run while a password or code is filled in on this page.");
+    }
+    this.#expectScript();
+    this.#stopped.clear();
+    this.#lastReal = 0;
+    const logs = [];
+    const { promise, resolve } = Promise.withResolvers();
+    const giveUp = () => resolve({ error: `The script did not end within ${seconds} seconds.` });
+    const timer = setTimeout(giveUp, seconds * 1000);
+    const page = consoleOf(this.#win);
+    const tools = this.#scriptTools({
+      zenLog: line => logs.length < MAX_LOGS && logs.push(line),
+      zenDone: value => resolve({ value }),
+      zenFail: error => resolve({ error }),
+    });
+    const end = Date.now() + seconds * 1000;
+    this.#hasScript = true;
+    try {
+      if (!start(code, page, { zenRun: page.makeDebuggeeValue(tools.zenRun) }) || Date.now() > end) {
+        giveUp(); // Zen has ended an endless loop.
+      }
+      const { value, error } = await promise;
+      if (this.#sawSecret || this.#hasSecret()) {
+        throw new PageError(TAINTED); // It came while the script was running.
+      }
+      return {
+        done: true, value: value && hide(value), error: error && hide(error), logs: logs.splice(0).map(hide),
+        stopped: [...this.#stopped],
+      };
+    } finally {
+      this.#hasScript = false;
+      clearTimeout(timer);
+    }
+  }
+
+  /** Functions for the code from Claude. They look at values of the page, so they have only its rights too. */
+  #scriptTools(functions) {
+    const sandbox = Cu.Sandbox(this.#win, {
+      sandboxPrototype: this.#win, sameZoneAs: this.#win, wantXrays: false, wantComponents: false, sandboxName: "Script of Claude",
+    });
+    for (const [defineAs, action] of Object.entries(functions)) {
+      Cu.exportFunction((...values) => void action(...values.map(String)), sandbox, { defineAs });
+    }
+    Cu.evalInSandbox(SCRIPT_TOOLS, sandbox, "latest", "zen-bridge", 1);
+    return Cu.waiveXrays(sandbox);
+  }
+
+  /** Comes before the page's own listeners. Real clicks of the user are trusted and pass. */
+  #guardPress(event) {
+    const target = event.composedTarget ?? event.target;
+    const element = target?.nodeType === 3 ? target.parentElement : target;
+    if (event.isTrusted && event.type !== "submit") {
+      // What the page does in answer to a real click may pass, but not if Claude made a click without agreement.
+      this.#lastReal = !this.#isActing || this.#agreed ? Date.now() : this.#lastReal;
+      return;
+    }
+    const isAnswer = Date.now() - this.#lastReal < (this.#hasScript ? REACTION_TIME_IN_SCRIPT : REACTION_TIME);
+    if (element?.nodeType !== 1 || element.ownerDocument !== this.document || isAnswer) {
+      return;
+    }
+    const button = event.type === "submit" ? event.submitter ?? this.#defaultButton(element) : element;
+    const label = button && PRESS_EVENTS.includes(event.type) && this.#consequencesOf(button);
+    if (label) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.#stopped.add(label);
+      if (!this.#hasScript) {
+        this.#notify(button, this.#notices.press);
+      }
+    } else if (event.type === "click" && this.#hasScript) {
+      this.#pointAt(element, true);
+    }
+  }
 }
+
+/** What Zen's developer tools use to run code from their console. Loaded only when it is needed. */
+function consoleOf(win) {
+  if (!globalThis.Debugger) {
+    ChromeUtils.importESModule("moz-src:///devtools/platform/jsdebugger.sys.mjs").addDebuggerToGlobal(globalThis);
+  }
+  return new Debugger().makeGlobalObjectReference(win);
+}
+
+/** Starts code that is either one expression or the body of a function with return. False if Zen has ended it. */
+function start(code, page, bindings) {
+  const run = body =>
+    page.executeInGlobalWithBindings(`zenRun(async console => {${body}\n})`, bindings, { url: "zen-bridge-script", lineNumber: 0 });
+  let result = run(`return (\n${code.replace(/[\s;]+$/, "")}\n)`);
+  if (result && "throw" in result) {
+    result = run(`\n${code}`);
+  }
+  if (result && "throw" in result) {
+    const error = result.throw.unsafeDereference?.();
+    throw new PageError(`The script has an error: ${String(error?.message ?? error)} (line ${error?.lineNumber ?? "?"})`);
+  }
+  return !!result;
+}
+
+/** Runs next to the code from Claude, with the same rights. */
+const SCRIPT_TOOLS = `
+  const zenShow = value => {
+    if (value === undefined) return "undefined";
+    if (typeof value === "string" || typeof value === "bigint") return String(value);
+    if (value instanceof Element) return value.outerHTML.slice(0, 2000);
+    if (typeof value?.length === "number" && typeof value.item === "function") value = [...value];
+    const seen = new WeakSet();
+    const text = JSON.stringify(value, (key, entry) => {
+      if (entry instanceof Element) return "<" + entry.localName + (entry.id ? " id=" + entry.id : "") + ">";
+      if (typeof entry === "bigint" || typeof entry === "function" || typeof entry === "symbol") return String(entry);
+      if (typeof entry === "object" && entry !== null) {
+        if (seen.has(entry)) return "(shown above)";
+        seen.add(entry);
+      }
+      return entry instanceof window.Map || entry instanceof window.Set ? [...entry] : entry;
+    });
+    return text ?? String(value);
+  };
+  const zenLine = (...values) => zenLog(values.map(zenShow).join(" ").slice(0, 2000));
+  const zenConsole = { log: zenLine, info: zenLine, warn: zenLine, error: zenLine, debug: zenLine };
+  var zenRun = async action => {
+    try {
+      zenDone(zenShow(await action(zenConsole)));
+    } catch (error) {
+      zenFail(typeof error === "object" && error && "message" in error ? (error.name ?? "Error") + ": " + error.message : String(error));
+    }
+  };
+`;
 
 const FIELDS = "input, textarea, [contenteditable]";
 /** True for secret fields, and for editors with a secret part. */

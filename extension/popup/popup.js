@@ -2,8 +2,12 @@ const $ = id => document.getElementById(id);
 const text = (key, ...values) => browser.i18n.getMessage(key, values);
 const DECISIONS = { always: "decisionAlways", session: "decisionSession", deny: "decisionDeny" };
 
-function row(title, detail, onRemove) {
+function row(title, detail, onRemove, { action = "remove", color } = {}) {
   const item = document.createElement("li");
+  if (color) {
+    item.className = "agent-tab";
+    item.style.setProperty("--agent", color);
+  }
   const info = document.createElement("div");
   const name = document.createElement("div");
   name.className = "name";
@@ -14,8 +18,8 @@ function row(title, detail, onRemove) {
   info.append(name, note);
   const remove = document.createElement("button");
   remove.type = "button";
-  remove.textContent = text("remove");
-  remove.setAttribute("aria-label", text("removeEntry", title));
+  remove.textContent = text(action);
+  remove.setAttribute("aria-label", text(`${action}Entry`, title));
   remove.addEventListener("click", async () => {
     await onRemove();
     await render();
@@ -23,6 +27,24 @@ function row(title, detail, onRemove) {
   });
   item.append(info, remove);
   return item;
+}
+
+/** An agent with its tabs. The user can take over each of them. */
+function agentRows({ name, color, tabs, busy, gone }) {
+  const head = document.createElement("li");
+  head.className = "agent";
+  head.style.setProperty("--agent", color);
+  const info = document.createElement("div");
+  const title = document.createElement("div");
+  title.className = "name";
+  title.textContent = name;
+  const note = document.createElement("p");
+  note.className = "detail";
+  note.textContent = text(gone ? "agentWaits" : busy ? "agentBusy" : "agentTabs", String(tabs.length));
+  info.append(title, note);
+  head.append(info);
+  return [head, ...tabs.map(tab =>
+    row(tab.title, tab.url, () => browser.zenBridge.takeTab(tab.id), { action: "take", color }))];
 }
 
 async function render() {
@@ -37,9 +59,17 @@ async function render() {
   $("allow").checked = !state.paused;
   $("empty").hidden = state.sites.length > 0;
   $("sites").replaceChildren(
-    ...state.sites.map(({ origin, decision }) =>
-      row(origin, text(DECISIONS[decision]), () => browser.zenBridge.forgetSite(origin))
-    )
+    ...state.sites.map(({ origin, decision }) => {
+      const hasScripts = state.scripts.some(entry => entry.origin === origin && entry.decision !== "deny");
+      const detail = text(DECISIONS[decision]);
+      return row(origin, hasScripts ? text("scriptsToo", detail) : detail, () => browser.zenBridge.forgetSite(origin));
+    })
+  );
+  $("agent-section").hidden = !state.agents.length && !state.taken.length;
+  $("agents").replaceChildren(
+    ...state.taken.map(tab =>
+      row(tab.title, text("takenByYou"), () => browser.zenBridge.giveTab(tab.id), { action: "giveBack" })),
+    ...state.agents.flatMap(agentRows)
   );
   $("trigger-section").hidden = !state.triggers.length;
   $("triggers").replaceChildren(

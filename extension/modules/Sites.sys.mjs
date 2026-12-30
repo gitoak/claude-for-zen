@@ -2,7 +2,6 @@
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
 
-const PREF = "extensions.zenBridge.allowedSites";
 const ANSWER_TIMEOUT = 150000;
 const LATE_ANSWER = 120000;
 
@@ -14,14 +13,19 @@ export class Sites {
   #open = new Map();
   #unanswered = new Map();
   #text;
+  #pref;
+  #messages;
 
-  constructor(text) {
+  /** `messages` is how the names of the texts in the question start. */
+  constructor(text, { pref = "extensions.zenBridge.allowedSites", messages = "site" } = {}) {
     this.#text = text;
+    this.#pref = pref;
+    this.#messages = messages;
   }
 
   get #always() {
     try {
-      const list = JSON.parse(Services.prefs.getStringPref(PREF, "[]"));
+      const list = JSON.parse(Services.prefs.getStringPref(this.#pref, "[]"));
       return Array.isArray(list) ? list : [];
     } catch {
       return [];
@@ -29,7 +33,7 @@ export class Sites {
   }
 
   set #always(list) {
-    Services.prefs.setStringPref(PREF, JSON.stringify([...new Set(list)].sort()));
+    Services.prefs.setStringPref(this.#pref, JSON.stringify([...new Set(list)].sort()));
   }
 
   list() {
@@ -80,8 +84,8 @@ export class Sites {
 
   async #ask(origin, win) {
     const button = await showDialog(win, {
-      title: this.#text("siteTitle"),
-      text: this.#text("siteText", origin),
+      title: this.#text(`${this.#messages}Title`),
+      text: this.#text(`${this.#messages}Text`, origin),
       buttons: [this.#text("siteAlways"), this.#text("siteDeny"), this.#text("siteSession")],
     });
     if (button === BUTTON.always) {
@@ -97,9 +101,13 @@ export class Sites {
    * Each agreement counts for one call. `id` names exactly what the user agrees to, so that an answer
    * that comes too late can only be used for the same thing.
    */
-  async confirm(win, id, text, { ask, title = "confirmTitle", yes = "confirmYes", no = "confirmNo" }) {
+  async confirm(win, id, text, { ask, agent, title = "confirmTitle", yes = "confirmYes", no = "confirmNo" }) {
     if (!ask) {
       throw new ToolError("This needs the user's agreement, and a trigger cannot ask for it.");
+    }
+    if (agent) {
+      id = `${agent.id} ${id}`; // An agreement never counts for another agent.
+      text = `${text}\n\n${this.#text("askedBy", agent.name)}`;
     }
     const question = this.#unanswered.get(id) ??
       showDialog(win, { title: this.#text(title), text, buttons: [this.#text(yes), this.#text(no)] });

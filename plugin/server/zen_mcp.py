@@ -5,15 +5,16 @@ import os
 import socket
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as TooLate
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tools import INSTRUCTIONS, TOOLS  # noqa: E402
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 CALL_TIMEOUT = 180  # Longer than the time Zen waits for the user to answer a question.
+MAX_CALLS = 32  # Subagents share this server, and some of their calls only wait.
 NOT_CONNECTED = (
     "Zen is not connected. Ask the user to start Zen and to check that the "
     "Zen Bridge extension is installed and enabled there."
@@ -45,30 +46,83 @@ def connect():
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             conn.connect(str(path))
-            conn.settimeout(CALL_TIMEOUT)
             return conn
         except OSError:
             conn.close()
     raise ToolError(NOT_CONNECTED)
 
 
-def ask_zen(method, params):
-    """Send one request on a connection of its own, so that calls can run in parallel."""
-    with connect() as conn:
+class Zen:
+    """One connection for as long as this server runs. Zen tells agents apart by it and notices when one is gone."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conn = None
+        self.waiting = {}
+        self.counter = 0
+        # The user sees this name in Zen and can tell several sessions apart.
+        self.session = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()).name
+
+    def ask(self, method, params, name=None, call=None):
+        reply = Future()
+        with self.lock:
+            self.counter += 1
+            number = self.counter
+            agent = {"session": self.session, "call": call, **({"name": name} if name else {})}
+            line = json.dumps({"id": number, "method": method, "params": params, "agent": agent}).encode() + b"\n"
+            self.send(line, number, reply)
         try:
-            conn.sendall(json.dumps({"id": 1, "method": method, "params": params}).encode() + b"\n")
-            with conn.makefile("rb") as lines:
-                line = lines.readline()
-        except TimeoutError:
+            message = reply.result(CALL_TIMEOUT)
+        except TooLate:
             raise ToolError("Zen did not answer in time.") from None
-        except OSError:
-            raise ToolError(NOT_CONNECTED) from None
-    if not line:
+        finally:
+            with self.lock:
+                self.waiting.pop(number, None)
+        if message is None:
+            raise ToolError(NOT_CONNECTED)
+        if "error" in message:
+            raise ToolError(message["error"])
+        return message.get("result")
+
+    def send(self, line, number, reply):
+        """Zen may have been restarted since the last call, so try a second time with a new connection."""
+        for _ in range(2):
+            if not self.conn:
+                self.conn = connect()
+                threading.Thread(target=self.listen, args=(self.conn,), daemon=True).start()
+            self.waiting[number] = (self.conn, reply)
+            try:
+                self.conn.sendall(line)
+                return
+            except OSError:
+                self.conn = None
         raise ToolError(NOT_CONNECTED)
-    reply = json.loads(line)
-    if "error" in reply:
-        raise ToolError(reply["error"])
-    return reply.get("result")
+
+    def close(self):
+        """The session has ended. Zen stops what is still running and frees its tabs."""
+        with self.lock:
+            if self.conn:
+                self.conn.shutdown(socket.SHUT_RDWR)
+
+    def listen(self, conn):
+        try:
+            with conn, conn.makefile("rb") as lines:
+                for line in lines:
+                    message = json.loads(line)
+                    with self.lock:
+                        _, reply = self.waiting.pop(message.get("id"), (None, None))
+                    if reply:
+                        reply.set_result(message)
+        except (OSError, ValueError):
+            pass
+        with self.lock:
+            if self.conn is conn:
+                self.conn = None
+            for number in [number for number, (used, _) in self.waiting.items() if used is conn]:
+                self.waiting.pop(number)[1].set_result(None)
+
+
+zen = Zen()
 
 
 def to_content(result):
@@ -79,12 +133,14 @@ def to_content(result):
     return [*content, {"type": "text", "text": result.get("text", "")}]
 
 
-def call_tool(params):
+def call_tool(params, request_id):
     name = params.get("name")
     if name not in {tool["name"] for tool in TOOLS}:
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
     try:
-        return {"content": to_content(ask_zen(name, params.get("arguments") or {}))}
+        arguments = dict(params.get("arguments") or {})
+        agent = arguments.pop("agent", None)
+        return {"content": to_content(zen.ask(name, arguments, agent, request_id))}
     except ToolError as error:
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
 
@@ -109,7 +165,7 @@ def handle(message):
         elif method == "tools/list":
             result = {"tools": TOOLS}
         elif method == "tools/call":
-            result = call_tool(params)
+            result = call_tool(params, request_id)
         elif method == "ping":
             result = {}
         else:
@@ -121,17 +177,31 @@ def handle(message):
     respond({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
+def cancel(request_id):
+    """The user has stopped Claude, so the rest of a chain must not go on in Zen."""
+    try:
+        zen.ask("cancel", {"call": request_id})
+    except ToolError:
+        pass
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stdin.reconfigure(encoding="utf-8")
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=MAX_CALLS) as pool:
         for line in sys.stdin:
             try:
                 message = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(message, dict) and "id" in message and "method" in message:
+            if not isinstance(message, dict):
+                continue
+            if "id" in message and "method" in message:
                 pool.submit(handle, message)
+            elif message.get("method") == "notifications/cancelled":
+                number = (message.get("params") or {}).get("requestId")
+                threading.Thread(target=cancel, args=(number,), daemon=True).start()
+        zen.close()
 
 
 if __name__ == "__main__":

@@ -10,14 +10,18 @@ function connect() {
   const port = browser.runtime.connectNative(HOST);
   connection = { connected: true, error: null };
 
-  port.onMessage.addListener(async ({ id, method, params }) => {
+  port.onMessage.addListener(async ({ id, method, params, client, agent, gone }) => {
     delay = FIRST_DELAY;
-    const reply = await browser.zenBridge.call(method, params);
+    if (gone !== undefined) {
+      return browser.zenBridge.endSession(gone);
+    }
+    const reply = await browser.zenBridge.call(method, params, { client, agent });
     port.postMessage({ id, ...reply });
   });
 
   port.onDisconnect.addListener(() => {
     connection = { connected: false, error: port.error ? port.error.message : null };
+    browser.zenBridge.endSession(null);
     setTimeout(connect, delay);
     delay = Math.min(delay * 2, MAX_DELAY);
   });

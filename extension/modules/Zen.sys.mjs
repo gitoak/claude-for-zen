@@ -9,18 +9,43 @@ const isFolder = element => !!element?.isZenFolder;
 const isSplit = element => !!element?.hasAttribute?.("split-view-group");
 
 export class Zen {
-  constructor({ tabs, sites, text }) {
+  constructor({ tabs, sites, agents, text }) {
     this.tabs = tabs;
     this.sites = sites;
+    this.agents = agents;
     this.text = text;
+  }
+
+  /** The workspace that an agent works in. It stays the same if the user or another agent switches to another one. */
+  home(win, { agent }) {
+    const spaces = win.gZenWorkspaces;
+    const own = spaces.getWorkspaces().find(space => space.uuid === agent?.workspace && !this.tabs.isLocked(win, space.uuid));
+    const space = own ?? spaces.getActiveWorkspace();
+    if (this.tabs.isLocked(win, space?.uuid)) {
+      throw new ToolError("The current workspace is locked. Name another workspace, or ask the user to unlock it in Zen.");
+    }
+    if (agent) {
+      agent.workspace = space?.uuid;
+    }
+    return space;
+  }
+
+  /** Stops if another agent uses one of these tabs. */
+  #checkFree(tabs, { agent }) {
+    tabs.forEach(tab => this.agents.check(this.tabs.numberOf(tab), agent));
+  }
+
+  #describeTab(tab, usedBy) {
+    const user = usedBy(tab);
+    return { ...this.tabs.describe(tab), ...(user ? { used_by: user } : {}) };
   }
 
   // Overview
 
-  async overview() {
+  async overview(usedBy) {
     const main = await this.tabs.mainWindow();
-    const seen = new Set();
-    const windows = this.tabs.windows().map(win => this.#describeWindow(win, seen));
+    const view = { usedBy, seen: new Set() };
+    const windows = this.tabs.windows().map(win => this.#describeWindow(win, view));
     const [first, ...others] = windows;
     const more = others.filter(entry => entry.essentials.length || entry.workspaces.some(w => w.tabs?.length || w.pinned?.length));
     return {
@@ -31,10 +56,10 @@ export class Zen {
     };
   }
 
-  #describeWindow(win, seen) {
+  #describeWindow(win, view) {
     const spaces = win.gZenWorkspaces;
     const essentials = [...win.document.querySelectorAll("#zen-essentials .zen-workspace-tabs-section")]
-      .flatMap(section => this.#describeItems(win, section.children, seen));
+      .flatMap(section => this.#describeItems(win, section.children, view));
     const workspaces = spaces.getWorkspaces().map(space => {
       const info = { id: space.uuid, name: space.name };
       if (space.icon) {
@@ -51,25 +76,25 @@ export class Zen {
       }
       const element = spaces.workspaceElement(space.uuid);
       if (element) {
-        info.pinned = this.#describeItems(win, element.pinnedTabsContainer.children, seen);
-        info.tabs = this.#describeItems(win, element.tabsContainer.children, seen);
+        info.pinned = this.#describeItems(win, element.pinnedTabsContainer.children, view);
+        info.tabs = this.#describeItems(win, element.tabsContainer.children, view);
       }
       return info;
     });
     return { workspaces, essentials };
   }
 
-  #describeItems(win, children, seen) {
+  #describeItems(win, children, view) {
     const items = [];
     for (const child of children) {
       if (win.gBrowser.isTab(child)) {
         const number = this.tabs.numberOf(child);
-        if (this.tabs.isUsable(child) && !seen.has(number)) {
-          seen.add(number);
-          items.push(this.tabs.describe(child));
+        if (this.tabs.isUsable(child) && !view.seen.has(number)) {
+          view.seen.add(number);
+          items.push(this.#describeTab(child, view.usedBy));
           const glance = child.querySelector(".tabbrowser-tab[zen-glance-tab]");
           if (glance) {
-            items.push(this.tabs.describe(glance));
+            items.push(this.#describeTab(glance, view.usedBy));
           }
         }
       } else if (isFolder(child)) {
@@ -77,15 +102,15 @@ export class Zen {
           folder: child.label,
           id: child.id,
           ...(child.collapsed ? { collapsed: true } : {}),
-          items: this.#describeItems(win, child.allItems, seen),
+          items: this.#describeItems(win, child.allItems, view),
         });
       } else if (isSplit(child)) {
-        const tabs = this.#describeItems(win, child.tabs, seen);
+        const tabs = this.#describeItems(win, child.tabs, view);
         if (tabs.length) {
           items.push({ split_view: tabs });
         }
       } else if (win.gBrowser.isTabGroup(child)) {
-        items.push({ group: child.label, items: this.#describeItems(win, child.tabs, seen) });
+        items.push({ group: child.label, items: this.#describeItems(win, child.tabs, view) });
       }
     }
     return items;
@@ -158,7 +183,7 @@ export class Zen {
 
   // Workspaces
 
-  async workspaceCreate({ name, icon, container, select = true }) {
+  async workspaceCreate({ name, icon, container, select = true }, { agent }) {
     const win = await this.tabs.mainWindow();
     const label = cleanName(name);
     const space = await win.gZenWorkspaces.createAndSaveWorkspace(
@@ -170,13 +195,19 @@ export class Zen {
     if (!space) {
       throw new ToolError("Zen did not create the workspace.");
     }
+    if (select && agent) {
+      agent.workspace = space.uuid;
+    }
     return { workspace: { id: space.uuid, name: space.name } };
   }
 
-  async workspaceSelect({ workspace }) {
+  async workspaceSelect({ workspace }, { agent }) {
     const win = await this.tabs.mainWindow();
     const space = this.workspace(win, workspace);
     await win.gZenWorkspaces.changeWorkspaceWithID(space.uuid);
+    if (agent) {
+      agent.workspace = space.uuid;
+    }
     return { selected: space.name };
   }
 
@@ -210,10 +241,13 @@ export class Zen {
     if (spaces.getWorkspaces().length < 2) {
       throw new ToolError("The last workspace cannot be deleted.");
     }
-    const count = spaces.allStoredTabs.filter(
+    const inside = () => spaces.allStoredTabs.filter(
       tab => tab.getAttribute("zen-workspace-id") === space.uuid && !tab.hasAttribute("zen-empty-tab")
-    ).length;
+    );
+    const count = inside().length;
+    this.#checkFree(inside(), ctx);
     await this.sites.confirm(win, `workspace ${space.uuid}`, this.text("confirmWorkspace", space.name, String(count)), ctx);
+    this.#checkFree(inside(), ctx); // The user may have taken a long time to answer.
     if (space.uuid === spaces.activeWorkspace) {
       const next = spaces.getWorkspaces().find(
         entry => entry.uuid !== space.uuid && !this.tabs.isLocked(win, entry.uuid)
@@ -229,7 +263,7 @@ export class Zen {
 
   // Folders
 
-  async folderCreate({ name, parent, workspace, tabs = [] }) {
+  async folderCreate({ name, parent, workspace, tabs = [] }, ctx) {
     const label = cleanName(name);
     const items = tabs.length ? this.tabs.findAll(tabs) : [];
     const win = items[0]?.documentGlobal ?? (await this.tabs.mainWindow());
@@ -243,10 +277,7 @@ export class Zen {
     } else if (workspace !== undefined) {
       options.workspaceId = this.workspace(win, workspace).uuid;
     } else {
-      options.workspaceId = win.gZenWorkspaces.activeWorkspace;
-      if (this.tabs.isLocked(win, options.workspaceId)) {
-        throw new ToolError("The current workspace is locked. Ask the user to unlock it in Zen.");
-      }
+      options.workspaceId = this.home(win, ctx).uuid;
     }
     const folder = win.gZenFolders.createFolder([], options);
     this.#putInFolder(win, items, folder);
@@ -306,12 +337,15 @@ export class Zen {
       await folder.unpackTabs();
       return { removed: name, tabs: "kept" };
     }
-    const count = [...win.gZenWorkspaces.allStoredTabs].filter(
+    const inside = () => [...win.gZenWorkspaces.allStoredTabs].filter(
       tab => folder.contains(tab) && !tab.hasAttribute("zen-empty-tab")
-    ).length;
+    );
+    const count = inside().length;
+    this.#checkFree(inside(), ctx);
     if (count) {
       await this.sites.confirm(win, `folder ${folder.id} ${count}`, this.text("confirmFolder", name, String(count)), ctx);
     }
+    this.#checkFree(inside(), ctx); // The user may have taken a long time to answer.
     await folder.delete();
     return { removed: name, tabs: "closed" };
   }
@@ -386,6 +420,7 @@ export class Zen {
       }
       await this.sites.confirm(win, `tabs ${foreign.map(tab => this.tabs.numberOf(tab))}`, this.text("confirmTabs", String(foreign.length), names.join("\n")), ctx);
     }
+    this.#checkFree(items, ctx); // Another agent may have started to use one of them meanwhile.
     for (const tab of items) {
       if (!tab.closing && tab.isConnected) {
         win.gBrowser.removeTab(tab, { animate: false });
@@ -460,13 +495,14 @@ export class Zen {
     return tab;
   }
 
-  async glanceAction(action) {
+  async glanceAction(action, ctx) {
     const win = await this.tabs.mainWindow();
     const glance = win.gZenGlanceManager;
     const tab = glance.getFocusedTab(1);
     if (!tab) {
       throw new ToolError("Glance is not open.");
     }
+    this.#checkFree([tab], ctx);
     if (action === "close") {
       await glance.closeGlance({ onTabClose: true });
       return { glance: "closed" };

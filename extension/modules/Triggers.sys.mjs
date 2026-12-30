@@ -2,8 +2,8 @@
 import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
 
-const MAX_ACTIVE = 10;
-const MAX_KEPT = 30;
+const MAX_ACTIVE = 10; // For each agent
+const MAX_KEPT = 100;
 const MAX_RUNS = 100;
 const MIN_PAUSE = 1000;
 const LOG_CHARS = 3000;
@@ -18,12 +18,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 export class Triggers {
   #all = new Map();
   #next = 1;
-  #news = [];
 
   static context = UNATTENDED;
 
-  constructor({ pages, runSteps, isPaused }) {
+  constructor({ pages, agents, runSteps, isPaused }) {
     this.pages = pages;
+    this.agents = agents;
     this.runSteps = runSteps;
     this.isPaused = isPaused;
   }
@@ -33,8 +33,8 @@ export class Triggers {
   }
 
   async create({ name, tab, when, steps, repeat = false, minutes = 60, reload_minutes: reload }, ctx) {
-    if (this.active.length >= MAX_ACTIVE) {
-      throw new ToolError(`There can be ${MAX_ACTIVE} active triggers. Delete one first.`);
+    if (this.active.filter(trigger => trigger.agent === ctx.agent).length >= MAX_ACTIVE) {
+      throw new ToolError(`You can have ${MAX_ACTIVE} active triggers. Delete one first.`);
     }
     if (when.changed !== undefined && reload !== undefined) {
       throw new ToolError("changed needs an element that stays. Use text or gone together with reload_minutes.");
@@ -44,7 +44,7 @@ export class Triggers {
     }
     await this.pages.page(tab, ctx); // Asks for the site now, while the user is there.
     const trigger = {
-      id: `t${this.#next++}`, name, tab, when, steps, repeat, reload,
+      id: `t${this.#next++}`, name, tab, when, steps, repeat, reload, agent: ctx.agent,
       state: "waiting", runs: 0, log: [], end: Date.now() + minutes * 60000,
     };
     this.#all.set(trigger.id, trigger);
@@ -62,11 +62,13 @@ export class Triggers {
     return { trigger: trigger.id, waiting_until: time(trigger.end) };
   }
 
-  list() {
-    this.#news = [];
+  list(agent) {
+    this.#all.forEach(trigger => trigger.agent === agent && this.#forgetNews(trigger));
     return {
-      triggers: [...this.#all.values()].map(({ id, name, tab, when, state, runs, log, end }) => ({
-        id, name, tab, when, state, runs, ...(state === "waiting" ? { waiting_until: time(end) } : {}), log,
+      triggers: [...this.#all.values()].map(({ id, name, tab, when, state, runs, log, end, agent: owner }) => ({
+        id, name, tab, when, state, runs, ...(state === "waiting" ? { waiting_until: time(end) } : {}),
+        // What the triggers of an ended session have found is for the user's next session.
+        ...(owner === agent || owner.gone ? { log } : {}), ...(owner === agent ? {} : { agent: owner.name }),
       })),
     };
   }
@@ -75,8 +77,9 @@ export class Triggers {
     return this.active.map(({ id, name, runs }) => ({ id, name, runs }));
   }
 
-  remove(id) {
-    const trigger = this.#get(id);
+  /** Without an agent, the user removes the trigger. */
+  remove(id, agent) {
+    const trigger = this.#get(id, agent);
     if (trigger.state === "waiting") {
       trigger.state = "deleted";
     }
@@ -89,29 +92,25 @@ export class Triggers {
   }
 
   /** Waits until a trigger has run again, or has ended. */
-  async next(id, seconds) {
-    const trigger = this.#get(id);
+  async next(id, seconds, { agent, call }) {
+    const trigger = this.#get(id, agent);
     const runs = trigger.reported ?? 0;
     const end = Date.now() + seconds * 1000;
-    while (trigger.runs === runs && trigger.state === "waiting" && Date.now() < end) {
+    while (trigger.runs === runs && trigger.state === "waiting" && Date.now() < end && !call.stopped) {
       await sleep(50);
     }
     trigger.reported = trigger.runs;
-    this.#news = this.#news.filter(entry => entry.id !== id);
+    this.#forgetNews(trigger);
     return { met: trigger.runs > runs, state: trigger.state, log: trigger.log.slice(-3) };
   }
 
-  /** Things that happened since Claude last heard of them. */
-  takeNews() {
-    const news = this.#news.map(entry => entry.text);
-    this.#news = [];
-    return news;
-  }
-
-  #get(id) {
+  #get(id, agent) {
     const trigger = this.#all.get(id);
     if (!trigger) {
       throw new ToolError(`There is no trigger ${id}.`);
+    }
+    if (agent && trigger.agent !== agent && !trigger.agent.gone) {
+      throw new ToolError(`This trigger belongs to another agent, ${trigger.agent.name}.`);
     }
     return trigger;
   }
@@ -127,20 +126,35 @@ export class Triggers {
     }
   }
 
-  #tell({ id, name }, text) {
-    this.#news.push({ id, text: `Trigger ${id} (${name}) ${text}` });
+  #tell({ id, name, agent }, text) {
+    this.agents.tell(agent, `Trigger ${id} (${name}) ${text}`);
+  }
+
+  #forgetNews({ id, agent }) {
+    agent.news = agent.news.filter(text => !text.startsWith(`Trigger ${id} `));
+  }
+
+  /** Runs something for a trigger as a call of the agent that made it. */
+  async #asCall(trigger, doing, action) {
+    const call = this.agents.begin(trigger.agent, doing, { unattended: true });
+    try {
+      return await action({ ...UNATTENDED, agent: trigger.agent, call });
+    } finally {
+      this.agents.finish(call);
+    }
   }
 
   async #watch(trigger) {
     while (trigger.state === "waiting" && Date.now() < trigger.end) {
-      if (this.isPaused()) {
+      if (this.isPaused() || this.agents.isTaken(trigger.tab)) {
         await sleep(MIN_PAUSE);
         continue;
       }
       if (!(await this.#wait(trigger, trigger.when))) {
         continue;
       }
-      const result = await this.runSteps({ steps: trigger.steps, tab: trigger.tab }, UNATTENDED);
+      const result = await this.#asCall(trigger, `trigger ${trigger.id}`, ctx =>
+        this.runSteps({ steps: trigger.steps, tab: trigger.tab }, ctx));
       const text = typeof result === "string" ? result : result.text;
       trigger.runs++;
       trigger.log = [...trigger.log, { at: time(), result: text.slice(0, LOG_CHARS) }].slice(-10);
@@ -155,21 +169,35 @@ export class Triggers {
     this.#finish(trigger, "expired", "The time was up.");
   }
 
+  /** While the user has taken over the tab, a trigger sees nothing of it and goes on later. */
+  async #look(trigger, when, seconds, isStopped) {
+    try {
+      return (await this.pages.waitFor({ tab: trigger.tab, ...when, seconds }, { ...WATCHING, agent: trigger.agent }, isStopped)).met;
+    } catch (error) {
+      if (this.agents.isTaken(trigger.tab)) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
   /** Waits a while for the condition. Loads the page again first if that was asked for. */
   async #wait(trigger, when) {
-    const isStopped = () => trigger.state !== "waiting" || this.isPaused() || Date.now() > trigger.end;
+    const isStopped = () => trigger.state !== "waiting" || this.isPaused() || this.agents.isTaken(trigger.tab) || Date.now() > trigger.end;
     const seconds = trigger.reload ? trigger.reload * 60 : 60;
     let left = seconds;
     while (left > 0 && !isStopped()) {
       const slice = Math.min(60, left);
-      const { met } = await this.pages.waitFor({ tab: trigger.tab, ...when, seconds: slice }, WATCHING, isStopped);
-      if (met) {
+      if (await this.#look(trigger, when, slice, isStopped)) {
         return true;
       }
       left -= slice;
     }
     if (trigger.reload && !isStopped()) {
-      await this.pages.navigate({ tab: trigger.tab, to: "reload" }, WATCHING);
+      await this.#asCall(trigger, `trigger ${trigger.id}`, async ({ call }) => {
+        await this.agents.turn(trigger.tab, call);
+        await this.pages.navigate({ tab: trigger.tab, to: "reload" }, WATCHING);
+      });
     }
     return false;
   }
@@ -182,9 +210,7 @@ export class Triggers {
         return;
       }
       while (trigger.state === "waiting" && Date.now() < trigger.end) {
-        const { met } = await this.pages.waitFor(
-          { tab: trigger.tab, url, seconds: 0.05 }, WATCHING);
-        if (!met) {
+        if (!this.agents.isTaken(trigger.tab) && !(await this.#look(trigger, { url }, 0.05))) {
           return;
         }
         await sleep(MIN_PAUSE);

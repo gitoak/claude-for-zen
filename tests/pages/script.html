@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Script page</title>
+<style>body{font:16px sans-serif;margin:20px} button{height:30px}</style>
+<p id="out">Nothing pressed</p><p id="count">Count 0</p>
+<button id="add" onclick="n++; count.textContent='Count '+n">Add one</button>
+<button id="buy" onclick="out.textContent='PRESSED buy'">Buy now</button>
+<button id="down" onmousedown="out.textContent='PRESSED down'">Delete account</button>
+<form id="pay" onsubmit="event.preventDefault(); out.textContent='PRESSED pay'"><input aria-label="Amount"><button>Pay now</button></form>
+<x-buy></x-buy>
+<label>New password <input id="pw" type="password"></label>
+<label>City <input id="city"></label>
+<iframe title="Inner" src="frame-empty.html" width="300" height="80"></iframe>
+<script>var n=0; const count=document.getElementById('count'), out=document.getElementById('out');
+customElements.define('x-buy', class extends HTMLElement { connectedCallback() {
+  const r = this.attachShadow({ mode: 'open' }); r.innerHTML = '<button>Buy it all</button>';
+  r.querySelector('button').onclick = () => { out.textContent = 'PRESSED shadow'; }; } });
+</script></html>
