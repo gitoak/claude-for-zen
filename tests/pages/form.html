@@ -1,0 +1,33 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Form page</title>
+<style>body{font:16px sans-serif;margin:20px} #tall{height:3000px} .fake{cursor:pointer;width:120px}
+#cover{position:fixed;right:0;bottom:0;width:200px;height:80px;background:#ddd}
+#covered{position:fixed;right:20px;bottom:20px}</style>
+<h1>Order <em>form</em></h1>
+<p>Some <b>bold</b> text.</p><p hidden>Hidden text</p>
+<nav aria-label="Main"><ul><li><a href="other.html?secret=1#x">Other page</a></li><li><a href="other.html" target="_blank">New tab</a></li></ul></nav>
+<form onsubmit="event.preventDefault(); log('submitted ' + event.isTrusted + ' ' + new URLSearchParams(new FormData(this)))">
+<label>Name <input name="name"></label>
+<label>Notes <textarea name="notes"></textarea></label>
+<label>Size <select name="size"><option value="s">Small</option><option value="l">Large</option></select></label>
+<label><input type="checkbox" name="gift"> Gift wrap</label>
+<label>Date <input type="date" name="date"></label>
+<label>Password <input type="password" name="pw" value="hunter2"></label>
+<label>Card <input name="card" autocomplete="cc-number"></label>
+<button>Send</button></form>
+<div class="fake" onclick="log('fake ' + event.isTrusted)">Fake button</div>
+<div id="dbl" ondblclick="log('double')" onmouseover="log('over')" class="fake">Double me</div>
+<my-widget></my-widget>
+<iframe id="inner" title="Inner" width="300" height="80"></iframe>
+<ol id="log" aria-label="Log"></ol>
+<div id="cover"></div><button id="covered" style="z-index:-1">Covered</button>
+<div id="tall"></div><p>The end</p>
+<script>
+const log = t => { const li = document.createElement('li'); li.textContent = t; document.getElementById('log').append(li); };
+customElements.define('my-widget', class extends HTMLElement { connectedCallback() {
+  const r = this.attachShadow({mode:'closed'}); r.innerHTML = '<button>Shadow button</button>';
+  r.querySelector('button').onclick = () => log('shadow'); } });
+document.querySelector('[name=name]').addEventListener('keydown', e => { if (e.ctrlKey) log('ctrl+' + e.key); });
+window.addEventListener('message', e => log('frame ' + e.data));
+const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+document.getElementById('inner').src = `http://${other}:${location.port}/frame.html`;
+</script></html>

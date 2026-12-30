@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <link rel="stylesheet" href="popup.css">
+    <script src="popup.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <h1 id="state" role="status"></h1>
+      <p id="help" hidden></p>
+    </header>
+    <label class="switch-row">
+      <span data-text="allowControl"></span>
+      <input id="allow" type="checkbox" role="switch">
+    </label>
+    <section id="trigger-section" aria-labelledby="triggers-title" hidden>
+      <h2 id="triggers-title" data-text="triggers"></h2>
+      <p data-text="triggersHelp"></p>
+      <ul id="triggers"></ul>
+    </section>
+    <section aria-labelledby="sites-title">
+      <h2 id="sites-title" data-text="sites"></h2>
+      <p id="empty" data-text="noSites" hidden></p>
+      <ul id="sites"></ul>
+    </section>
+  </body>
+</html>

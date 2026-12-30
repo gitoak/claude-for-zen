@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Live page</title>
+<label><input type="checkbox" style="display:none" id="hidden"> Fancy box</label>
+<button onclick="setTimeout(()=>{document.getElementById('status').textContent='Status ready'; }, 400)">Start slow</button>
+<button onclick="fetch('other.html?'+Math.random()).then(r=>r.text()).then(()=>setTimeout(()=>{out.textContent='Loaded by fetch'},30))">Load data</button>
+<button onclick="n++; count.textContent='Count '+n">Add one</button>
+<button onclick="this.after(Object.assign(document.createElement('button'),{textContent:'Late button',onclick(){out.textContent='late clicked'}}))">Reveal</button>
+<button onclick="document.getElementById('status').textContent='Status waiting'">Reset status</button>
+<button onclick="out.textContent='bought '+(++n)">Buy now</button>
+<button onclick="out.textContent=confirm('Really?')?'yes':'no'">Ask me</button>
+<button>Same</button><button>Same</button>
+<p id="status">Status waiting</p><p id="count">Count 0</p><p id="out">Nothing yet</p>
+<div oncontextmenu="out.textContent='menu '+event.isTrusted" style="cursor:pointer">Menu area</div>
+<script>var n=0; const count=document.getElementById('count'), out=document.getElementById('out');</script></html>

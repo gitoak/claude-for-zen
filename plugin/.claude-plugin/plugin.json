@@ -1,0 +1,10 @@
+{
+  "name": "zen",
+  "displayName": "Zen Browser",
+  "version": "1.0.0",
+  "description": "Control the Zen browser: web pages, workspaces, nested folders, essentials, split view, Glance and compact mode",
+  "author": { "name": "gitoak", "url": "https://github.com/gitoak" },
+  "homepage": "https://github.com/gitoak/claude-for-zen",
+  "repository": "https://github.com/gitoak/claude-for-zen",
+  "keywords": ["zen", "browser", "automation"]
+}

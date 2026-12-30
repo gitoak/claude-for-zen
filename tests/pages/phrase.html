@@ -1,0 +1,19 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Phrase page</title>
+<style>body{margin:10px}</style>
+<h1>Backup</h1>
+<div contenteditable aria-label="Recovery phrase"><div>apple   banana</div>
+  <div>cherry<br>damson</div><p contenteditable>elder</p><p>oak</p></div>
+<div contenteditable aria-label="Security code">417</div><div id="box">Around it</div><button aria-labelledby="copy">x</button>
+<input type="password" aria-label="Password" value="title-secret">
+<button onclick="document.title = 'Your password is ' + document.querySelector('input').value">Put it in the title</button>
+<x-login></x-login><p id="shown"></p>
+<div contenteditable aria-label="Letter">Dear reader <span contenteditable aria-label="API key">inner-secret</span></div>
+<textarea aria-label="Seed phrase">area-secret</textarea>
+<select autocomplete="cc-exp-month" aria-label="Month"><option>01</option><option selected>07</option></select>
+<select autocomplete="cc-exp-year" aria-label="Year"><option>2027</option><option selected>2028</option></select><p>Copyright 2028</p>
+<button onclick="setTimeout(() => { document.title = 'title-secret again'; }, 300)">Title later</button>
+<script>customElements.define('x-login', class extends HTMLElement { connectedCallback() {
+  const root = this.attachShadow({ mode: 'closed' });
+  root.innerHTML = '<input type="password" aria-label="Inner password" value="shadow-secret"><button>Show it</button>';
+  root.querySelector('button').onclick = () => { shown.textContent = 'You typed shadow-secret'; }; } });</script>
+<p id="copy"></p><button onclick="copy.textContent = 'apple banana, cherry'">Later</button></html>

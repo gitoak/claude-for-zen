@@ -40,7 +40,7 @@ installation; everything else comes from the linked source.
 | | Shown in Claude as | Zen features | Main drawback |
 |---|---|---|---|
 | A. Patched copy of the official extension | built-in browser | no | see below |
-| B. Own extension on Claude Code's native host | possibly built-in browser | needs an extra channel | untested and undocumented |
+| B. Own extension on Claude's native host | not shown (tested) | needs an extra channel | Claude never contacts it |
 | C. Own plugin with a local server and an own extension | its own name | yes | not identical to the Chrome integration |
 
 **A** exists as [claude-for-firefox](https://github.com/VoidChecksum/claude-for-firefox).
@@ -49,16 +49,42 @@ Claude Code into the browser. This project will not do that: tokens would sit in
 storage, and Anthropic's [consumer terms](https://www.anthropic.com/legal/consumer-terms)
 restrict reverse engineering.
 
-**B** would contain only original code and no tokens. Whether Claude Code accepts such an
-extension, and whether the terms allow it, is open.
+**B** was tested with an extension of our own, containing no Anthropic code and no tokens:
 
-**C** uses documented extension points only and is the recommended base. Page control and
-Zen control would live in one extension, connected through native messaging, so no debug
-port is needed.
+1. Zen can start `claude --chrome-native-host`, which opens its local socket as usual.
+   The desktop app's host starts with Zen's extension ID too and answers a ping.
+2. Neither Claude Code (`claude --chrome`) nor a Code session in the desktop app listed
+   Zen as a connected browser. Zen received no message from Claude.
+3. The debug log shows why: Claude Code connects to `bridge.claudeusercontent.com` and
+   takes its browser list from there. Only an extension signed in to the account appears.
 
-## Safety requirements for a real version
+Getting onto that list would mean giving Zen the sign-in of the official extension, as
+option A does. This project will not do that. Not tested: whether Claude Code falls back
+to the local socket when the bridge is unavailable.
+
+**C** uses documented extension points only. It is what this repository now contains. Page control
+and Zen control live in one extension, connected through native messaging, so no debug port is
+needed and `navigator.webdriver` stays `false`.
+
+## Learned while building (tested)
+
+- Zen reads native messaging manifests only from `~/.mozilla/native-messaging-hosts`, also when
+  `~/.config/mozilla` exists.
+- Page processes may only read an extension's modules if the file lies in the profile, as
+  installed extensions do.
+- An actor for web pages must be registered with `safeForUntrustedWebProcess`.
+- `element.labels` searches the whole page for each field. Reading 20,000 buttons took 10 seconds
+  with it and 0.3 seconds without it.
+- Six actions took 0.50 seconds in Zen one by one and 0.43 seconds as a chain. The gain is
+  elsewhere: Claude has to think and answer once instead of six times.
+
+The ideas of chains, answers that only hold changes, and event-driven waiting are also used by
+other agents, for example [skydive-browser](https://github.com/pbc1017/skydive-browser).
+
+## Safety rules
 
 - Text on web pages is data, never instructions (prompt injection).
 - The privileged part offers a fixed list of actions and never runs arbitrary code.
 - Communication stays local, over native messaging and a socket only the user can access.
-- Sending, buying and deleting need confirmation, and sites are allowed one by one.
+- Sites are allowed one by one. Secret fields cannot be read or filled.
+- Paying, giving access and deleting need a yes in Zen each time.

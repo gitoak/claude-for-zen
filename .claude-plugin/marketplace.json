@@ -1,0 +1,8 @@
+{
+  "name": "claude-for-zen",
+  "owner": { "name": "gitoak" },
+  "description": "Control the Zen browser from Claude Code",
+  "plugins": [
+    { "name": "zen", "source": "./plugin", "description": "Control the Zen browser from Claude Code" }
+  ]
+}

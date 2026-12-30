@@ -1,0 +1,36 @@
+[
+  {
+    "namespace": "zenBridge",
+    "description": "Privileged part of the Zen bridge. Offers a fixed list of actions.",
+    "functions": [
+      {
+        "name": "call",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          { "name": "method", "type": "string" },
+          { "name": "params", "type": "object", "additionalProperties": { "type": "any" } }
+        ]
+      },
+      { "name": "getState", "type": "function", "async": true, "parameters": [] },
+      {
+        "name": "setPaused",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "paused", "type": "boolean" }]
+      },
+      {
+        "name": "forgetSite",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "origin", "type": "string" }]
+      },
+      {
+        "name": "removeTrigger",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "id", "type": "string" }]
+      }
+    ]
+  }
+]

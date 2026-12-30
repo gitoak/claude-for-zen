@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Login page</title>
+<style>body{margin:20px;font:16px sans-serif} input{width:300px;height:30px;font-size:20px;display:block}</style>
+<form onsubmit="event.preventDefault(); document.title='signed in'">
+<label>User <input name="user"></label>
+<label>Password <input id="pw" type="password" name="password" value="hunter2-secret"></label>
+<label>Shown password <input id="shown" type="password" value="hunter2-shown"></label>
+<label>Security code <input name="code" value="987654"></label>
+<label>IBAN <input name="iban" value="DE00123456789"></label>
+<textarea aria-label="Recovery phrase">apple banana cherry</textarea>
+<button>Sign in</button></form>
+<p>Token ghp_abcdefghijklmnopqrstuvwxyz0123456789 end</p>
+<a href="/reset?token=topsecret">Reset link</a>
+<button onclick="document.getElementById('echo').textContent='You typed '+document.getElementById('pw').value+'!'">Repeat it</button>
+<p id="echo"></p>
+<div tabindex="0" id="paste" contenteditable>Paste here</div>
+<script>document.getElementById('shown').type='text'</script></html>

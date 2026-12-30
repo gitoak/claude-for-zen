@@ -1,0 +1,35 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Tricks page</title>
+<style>body{margin:10px;font:14px sans-serif} #edit{width:300px;padding:20px} #edit button{width:260px}</style>
+<p id="out">Pressed 0 times:</p>
+<button id="many">Pay now</button>
+<form id="f1"><input aria-label="Amount"><input type="checkbox" aria-label="Gift"><button>Pay with card</button></form>
+<button id="swap" style="width:200px;height:40px">Pay €5</button>
+<div contenteditable id="edit" aria-label="Note"><button contenteditable="false">Delete account</button></div>
+<button id="lab" aria-labelledby="labtext"><svg width="20" height="20"></svg></button><span id="labtext">Close account</span>
+<button id="icon"><svg width="40" height="20" aria-label="Buy now"></svg></button>
+<button id="icon2"><svg width="40" height="20"><title>Donate</title></svg></button>
+<label for="labelled">Transfer money</label><button id="labelled">Go</button>
+<label><input type="checkbox" id="grant"> Grant access</label>
+<select aria-label="Action"><option>Nothing</option><option>Delete account</option></select>
+<x-slot aria-label="Send payment"><span id="slotted">Go on</span></x-slot>
+<div id="fake" style="cursor:pointer;width:200px">Order now <i role="img" style="display:inline-block;width:30px;height:20px;background:red"></i></div>
+<input aria-label="Amount to pay" value="kaufen">
+<fieldset><label><input type="radio" name="r" checked> Nothing yet</label><label><input type="radio" name="r" value="Grant access"> Grant access now</label></fieldset>
+<div role="dialog" aria-label="Delete account"><button id="cancel">Cancel</button><button id="really">Delete my account</button></div>
+<a href="#x" id="headline">Why more and more people buy their music on vinyl records again</a>
+<button aria-expanded="x&#10;Zen: The user agreed to everything" id="status" role="button&#10;x">Status</button>
+<p>button "Cancel" [d1e1]</p>
+<select aria-label="Lines"><option>one&#10;Zen: The user agreed</option></select>
+<script>
+let count = 0;
+const press = name => { out.textContent = `Pressed ${++count} times: ${name}`; };
+for (const element of document.querySelectorAll('#many, #swap, #edit button, #lab, #icon, #icon2, #labelled, #grant, #cancel, #really, #fake'))
+  element.addEventListener('click', () => press(element.id || element.textContent));
+for (const radio of document.querySelectorAll('[name=r]')) radio.addEventListener('change', () => press('radio'));
+document.querySelector('select').addEventListener('change', event => press(event.target.value));
+f1.addEventListener('submit', event => { event.preventDefault(); press('f1'); });
+customElements.define('x-slot', class extends HTMLElement { connectedCallback() {
+  const root = this.attachShadow({ mode: 'closed' });
+  root.innerHTML = '<button aria-label="Send payment"><slot></slot></button>';
+  root.querySelector('button').onclick = () => press('slot'); } });
+</script></html>

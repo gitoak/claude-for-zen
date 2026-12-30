@@ -1,0 +1,19 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Cards page</title>
+<style>
+body { margin: 0; font: 14px/20px sans-serif }
+section, a, [contenteditable] { position: absolute; left: 0; width: 400px; height: 90px; overflow: hidden }
+p { margin: 0; height: 40px; overflow: hidden }
+i { display: inline-block; width: 30px; height: 20px; background: red }
+[id] { height: 30px; width: 200px }
+</style>
+<section style="top: 0; cursor: pointer"><p>A long description of this product that fills several lines, so that the whole card has a lot of text.</p>
+  <div id="card"><i></i> Buy it now</div></section>
+<section style="top: 100px" onclick="void 0"><p>Another long description of a product that fills several lines, so that the start of the text says nothing about what comes at the end of it.</p>
+  <div id="wrapper"><i></i> Purchase it</div></section>
+<div style="top: 200px" contenteditable aria-label="Draft"><p>Some text</p><button id="editor"><span>Close your account</span></button></div>
+<a style="top: 300px" href="form.html"><p></p><span>Seven good reasons why people still buy records</span></a>
+<div style="position: absolute; top: 400px">Pressed <b>0</b> times:</div>
+<script>
+for (const element of document.querySelectorAll('[id]'))
+  element.addEventListener('click', () => { document.querySelector('b').textContent++; });
+</script></html>

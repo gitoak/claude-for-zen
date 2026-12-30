@@ -1,0 +1,10 @@
+/* Marks the tab that Claude is working in. */
+.browserSidebarContainer[zen-bridge-active] {
+  outline: 2px solid var(--zen-primary-color, AccentColor);
+  outline-offset: -2px;
+}
+
+.tabbrowser-tab[zen-bridge-active] .tab-background {
+  outline: 1px solid var(--zen-primary-color, AccentColor);
+  outline-offset: -1px;
+}

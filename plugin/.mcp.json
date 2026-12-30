@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "browser": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server/zen_mcp.py"]
+    }
+  }
+}

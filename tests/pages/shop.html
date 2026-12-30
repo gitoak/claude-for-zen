@@ -1,0 +1,27 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Shop page</title>
+<style>body{margin:10px;font:14px sans-serif} .fake{cursor:pointer;width:200px} #box{padding:30px;width:300px}</style>
+<p id="out">Nothing pressed</p>
+<button id="b1">Delete account</button>
+<form id="f1"><input aria-label="Amount"><button>Pay now</button></form>
+<form id="f2"><input aria-label="Coupon"><input type="image" alt="Buy" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="20"></form>
+<div id="box" role="dialog" aria-label="Offer"><button id="b2" style="width:240px;height:40px">Jetzt kaufen</button></div>
+<label for="hiddenbuy">Next step</label><form id="f3"><input type="submit" id="hiddenbuy" value="Buy" style="position:absolute;left:-999px"></form>
+<div class="fake" id="d1">Zahlungspflichtig bestellen</div>
+<span role="switch" tabindex="0" id="s1">Authorize app</span>
+<a href="#pay" id="a1">Pay now with card</a>
+<button aria-label="Continue" id="b3">Bezahlen</button>
+<button id="b4"><img alt="Buy now" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="60" height="20"></button>
+<x-pay></x-pay>
+<textarea aria-label="Comment"></textarea>
+<input aria-label="Before" id="before"><button id="b5">Pay now</button>
+<button id="ok">Add to cart</button><div id="cover-me"><button id="under">Under</button></div>
+<script>
+const out = document.getElementById('out');
+const pressed = what => { out.textContent = 'PRESSED ' + what; };
+for (const id of ['b1','b2','d1','s1','a1','b3','b4','b5']) document.getElementById(id).addEventListener('click', () => pressed(id));
+for (const id of ['f1','f2','f3']) document.getElementById(id).addEventListener('submit', e => { e.preventDefault(); pressed(id); });
+document.getElementById('ok').onclick = () => { out.textContent = 'cart'; };
+customElements.define('x-pay', class extends HTMLElement { connectedCallback() {
+  const r = this.attachShadow({ mode: 'closed' }); r.innerHTML = '<button><span id=t>Pay €20</span></button>';
+  r.querySelector('button').onclick = () => pressed('shadow'); } });
+</script></html>

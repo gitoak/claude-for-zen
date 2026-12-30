@@ -1,0 +1,498 @@
+/** Zen's own features: workspaces, folders, essentials, split view, Glance and compact mode. */
+import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import { ToolError } from "./Errors.sys.mjs";
+import { containerName } from "./Tabs.sys.mjs";
+
+const LAYOUTS = { columns: "vsep", rows: "hsep", grid: "grid" };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const isFolder = element => !!element?.isZenFolder;
+const isSplit = element => !!element?.hasAttribute?.("split-view-group");
+
+export class Zen {
+  constructor({ tabs, sites, text }) {
+    this.tabs = tabs;
+    this.sites = sites;
+    this.text = text;
+  }
+
+  // Overview
+
+  async overview() {
+    const main = await this.tabs.mainWindow();
+    const seen = new Set();
+    const windows = this.tabs.windows().map(win => this.#describeWindow(win, seen));
+    const [first, ...others] = windows;
+    const more = others.filter(entry => entry.essentials.length || entry.workspaces.some(w => w.tabs?.length || w.pinned?.length));
+    return {
+      ...first,
+      compact_mode: main.gZenCompactModeManager.preference,
+      containers: this.tabs.containers(),
+      ...(more.length ? { other_windows: more } : {}),
+    };
+  }
+
+  #describeWindow(win, seen) {
+    const spaces = win.gZenWorkspaces;
+    const essentials = [...win.document.querySelectorAll("#zen-essentials .zen-workspace-tabs-section")]
+      .flatMap(section => this.#describeItems(win, section.children, seen));
+    const workspaces = spaces.getWorkspaces().map(space => {
+      const info = { id: space.uuid, name: space.name };
+      if (space.icon) {
+        info.icon = space.icon;
+      }
+      if (space.uuid === spaces.activeWorkspace) {
+        info.selected = true;
+      }
+      if (space.containerTabId) {
+        info.container = containerName(space.containerTabId);
+      }
+      if (this.tabs.isLocked(win, space.uuid)) {
+        return { ...info, locked: true };
+      }
+      const element = spaces.workspaceElement(space.uuid);
+      if (element) {
+        info.pinned = this.#describeItems(win, element.pinnedTabsContainer.children, seen);
+        info.tabs = this.#describeItems(win, element.tabsContainer.children, seen);
+      }
+      return info;
+    });
+    return { workspaces, essentials };
+  }
+
+  #describeItems(win, children, seen) {
+    const items = [];
+    for (const child of children) {
+      if (win.gBrowser.isTab(child)) {
+        const number = this.tabs.numberOf(child);
+        if (this.tabs.isUsable(child) && !seen.has(number)) {
+          seen.add(number);
+          items.push(this.tabs.describe(child));
+          const glance = child.querySelector(".tabbrowser-tab[zen-glance-tab]");
+          if (glance) {
+            items.push(this.tabs.describe(glance));
+          }
+        }
+      } else if (isFolder(child)) {
+        items.push({
+          folder: child.label,
+          id: child.id,
+          ...(child.collapsed ? { collapsed: true } : {}),
+          items: this.#describeItems(win, child.allItems, seen),
+        });
+      } else if (isSplit(child)) {
+        const tabs = this.#describeItems(win, child.tabs, seen);
+        if (tabs.length) {
+          items.push({ split_view: tabs });
+        }
+      } else if (win.gBrowser.isTabGroup(child)) {
+        items.push({ group: child.label, items: this.#describeItems(win, child.tabs, seen) });
+      }
+    }
+    return items;
+  }
+
+  // Finding things
+
+  workspace(win, wanted) {
+    const spaces = win.gZenWorkspaces.getWorkspaces();
+    const text = String(wanted).trim();
+    const matches = spaces.filter(space => space.uuid === text);
+    if (!matches.length) {
+      matches.push(...spaces.filter(space => space.name.trim().toLowerCase() === text.toLowerCase()));
+    }
+    if (matches.length !== 1) {
+      throw new ToolError(
+        matches.length
+          ? `Several workspaces are called "${text}". Use the id from tabs_list.`
+          : `There is no workspace "${text}". Available: ${spaces.map(space => space.name).join(", ")}`
+      );
+    }
+    if (this.tabs.isLocked(win, matches[0].uuid)) {
+      throw new ToolError("This workspace is locked. Ask the user to unlock it in Zen.");
+    }
+    return matches[0];
+  }
+
+  #folders(win) {
+    return win.gZenWorkspaces.allTabGroups.filter(
+      group => isFolder(group) && !this.tabs.isLocked(win, group.getAttribute("zen-workspace-id"))
+    );
+  }
+
+  folder(win, wanted) {
+    const folders = this.#folders(win);
+    const text = String(wanted).trim();
+    const matches = folders.filter(folder => folder.id === text);
+    if (!matches.length) {
+      matches.push(...folders.filter(folder => folder.label.trim().toLowerCase() === text.toLowerCase()));
+    }
+    if (matches.length !== 1) {
+      throw new ToolError(
+        matches.length
+          ? `Several folders are called "${text}". Use the id from tabs_list.`
+          : `There is no folder "${text}".`
+      );
+    }
+    return matches[0];
+  }
+
+  #level(folder) {
+    let level = 0;
+    for (let parent = folder.group; parent; parent = parent.group) {
+      level++;
+    }
+    return level;
+  }
+
+  /** Levels of folders below and including this one. */
+  #height(folder) {
+    return 1 + Math.max(0, ...folder.allItems.filter(isFolder).map(child => this.#height(child)));
+  }
+
+  #checkDepth(parent, height) {
+    const limit = Services.prefs.getIntPref("zen.folders.max-subfolders", 5);
+    if (this.#level(parent) + 1 + height > limit) {
+      throw new ToolError(`Zen allows ${limit} levels of folders. This would be too deep.`);
+    }
+  }
+
+  // Workspaces
+
+  async workspaceCreate({ name, icon, container, select = true }) {
+    const win = await this.tabs.mainWindow();
+    const label = cleanName(name);
+    const space = await win.gZenWorkspaces.createAndSaveWorkspace(
+      label,
+      icon || undefined,
+      !select,
+      container ? this.tabs.containerId(container) : 0
+    );
+    if (!space) {
+      throw new ToolError("Zen did not create the workspace.");
+    }
+    return { workspace: { id: space.uuid, name: space.name } };
+  }
+
+  async workspaceSelect({ workspace }) {
+    const win = await this.tabs.mainWindow();
+    const space = this.workspace(win, workspace);
+    await win.gZenWorkspaces.changeWorkspaceWithID(space.uuid);
+    return { selected: space.name };
+  }
+
+  async workspaceEdit({ workspace, name, icon, container, position }) {
+    const win = await this.tabs.mainWindow();
+    const spaces = win.gZenWorkspaces;
+    const space = this.workspace(win, workspace);
+    if (position !== undefined && (position < 1 || position > spaces.getWorkspaces().length)) {
+      throw new ToolError(`The position must be between 1 and ${spaces.getWorkspaces().length}.`);
+    }
+    if (name !== undefined) {
+      space.name = cleanName(name);
+    }
+    if (icon !== undefined) {
+      space.icon = icon;
+    }
+    if (container !== undefined) {
+      space.containerTabId = this.tabs.containerId(container);
+    }
+    spaces.saveWorkspace(space);
+    if (position !== undefined) {
+      await spaces.reorderWorkspace(space.uuid, position - 1);
+    }
+    return { workspace: { id: space.uuid, name: space.name } };
+  }
+
+  async workspaceDelete({ workspace }, ctx) {
+    const win = await this.tabs.mainWindow();
+    const spaces = win.gZenWorkspaces;
+    const space = this.workspace(win, workspace);
+    if (spaces.getWorkspaces().length < 2) {
+      throw new ToolError("The last workspace cannot be deleted.");
+    }
+    const count = spaces.allStoredTabs.filter(
+      tab => tab.getAttribute("zen-workspace-id") === space.uuid && !tab.hasAttribute("zen-empty-tab")
+    ).length;
+    await this.sites.confirm(win, `workspace ${space.uuid}`, this.text("confirmWorkspace", space.name, String(count)), ctx);
+    if (space.uuid === spaces.activeWorkspace) {
+      const next = spaces.getWorkspaces().find(
+        entry => entry.uuid !== space.uuid && !this.tabs.isLocked(win, entry.uuid)
+      );
+      if (!next) {
+        throw new ToolError("All other workspaces are locked.");
+      }
+      await spaces.changeWorkspaceWithID(next.uuid);
+    }
+    await Promise.race([spaces.removeWorkspace(space.uuid), sleep(3000)]);
+    return { deleted: space.name };
+  }
+
+  // Folders
+
+  async folderCreate({ name, parent, workspace, tabs = [] }) {
+    const label = cleanName(name);
+    const items = tabs.length ? this.tabs.findAll(tabs) : [];
+    const win = items[0]?.documentGlobal ?? (await this.tabs.mainWindow());
+    const options = { label };
+    if (parent !== undefined) {
+      const outer = this.folder(win, parent);
+      this.#checkDepth(outer, 1);
+      outer.collapsed = false;
+      options.insertAfter = outer.groupContainer.lastElementChild;
+      options.workspaceId = outer.getAttribute("zen-workspace-id");
+    } else if (workspace !== undefined) {
+      options.workspaceId = this.workspace(win, workspace).uuid;
+    } else {
+      options.workspaceId = win.gZenWorkspaces.activeWorkspace;
+      if (this.tabs.isLocked(win, options.workspaceId)) {
+        throw new ToolError("The current workspace is locked. Ask the user to unlock it in Zen.");
+      }
+    }
+    const folder = win.gZenFolders.createFolder([], options);
+    this.#putInFolder(win, items, folder);
+    return { folder: { id: folder.id, name: folder.label, parent: folder.group?.label } };
+  }
+
+  async folderEdit({ folder: wanted, name, collapsed, parent, workspace }) {
+    const win = await this.tabs.mainWindow();
+    const folder = this.folder(win, wanted);
+    if (parent !== undefined && workspace !== undefined) {
+      throw new ToolError("Give either parent or workspace, not both.");
+    }
+    if (name !== undefined) {
+      folder.name = cleanName(name);
+      folder.dispatchEvent(new win.CustomEvent("ZenFolderRenamed", { bubbles: true }));
+    }
+    if (parent !== undefined && parent !== "none") {
+      const outer = this.folder(win, parent);
+      if (outer === folder || folder.contains(outer)) {
+        throw new ToolError("A folder cannot be moved into itself.");
+      }
+      this.#checkDepth(outer, this.#height(folder));
+      outer.collapsed = false;
+      this.#moveFolder(win, folder, outer.getAttribute("zen-workspace-id"), () =>
+        outer.groupContainer.append(folder)
+      );
+    } else if (parent === "none" || workspace !== undefined) {
+      const id = workspace !== undefined
+        ? this.workspace(win, workspace).uuid
+        : folder.getAttribute("zen-workspace-id");
+      const pinned = win.gZenWorkspaces.workspaceElement(id).pinnedTabsContainer;
+      this.#moveFolder(win, folder, id, () => pinned.insertBefore(folder, pinned.lastChild));
+    }
+    if (collapsed !== undefined) {
+      folder.collapsed = collapsed;
+    }
+    return { folder: { id: folder.id, name: folder.label, parent: folder.group?.label } };
+  }
+
+  #moveFolder(win, folder, workspaceId, move) {
+    win.gBrowser.zenHandleTabMove(folder, move);
+    for (const element of [folder, ...folder.allItemsRecursive]) {
+      element.setAttribute("zen-workspace-id", workspaceId);
+    }
+    win.gBrowser.tabContainer._invalidateCachedTabs();
+    folder.dispatchEvent(new win.CustomEvent("ZenFolderChangedWorkspace", { bubbles: true }));
+  }
+
+  async folderDelete({ folder: wanted, close_tabs: closeTabs = false }, ctx) {
+    const win = await this.tabs.mainWindow();
+    const folder = this.folder(win, wanted);
+    const name = folder.label;
+    if (!closeTabs) {
+      if (folder.allItems.some(isFolder)) {
+        throw new ToolError("This folder contains other folders. Move or delete those first.");
+      }
+      await folder.unpackTabs();
+      return { removed: name, tabs: "kept" };
+    }
+    const count = [...win.gZenWorkspaces.allStoredTabs].filter(
+      tab => folder.contains(tab) && !tab.hasAttribute("zen-empty-tab")
+    ).length;
+    if (count) {
+      await this.sites.confirm(win, `folder ${folder.id} ${count}`, this.text("confirmFolder", name, String(count)), ctx);
+    }
+    await folder.delete();
+    return { removed: name, tabs: "closed" };
+  }
+
+  #putInFolder(win, items, folder) {
+    const space = folder.getAttribute("zen-workspace-id");
+    for (const tab of items) {
+      if (tab.hasAttribute("zen-essential")) {
+        win.gZenPinnedTabManager.removeEssentials(tab, false);
+      }
+      if (tab.getAttribute("zen-workspace-id") !== space) {
+        win.gBrowser.ungroupTab(tab);
+        win.gZenWorkspaces.moveTabToWorkspace(tab, space);
+      }
+      win.gBrowser.pinTab(tab);
+      folder.addTabs([isSplit(tab.group) ? tab.group : tab]);
+    }
+  }
+
+  // Tabs
+
+  async tabsMove({ tabs, folder, workspace, essentials, pinned }) {
+    const targets = [folder, workspace, essentials, pinned].filter(target => target !== undefined);
+    if (targets.length !== 1 || essentials === false) {
+      throw new ToolError("Give exactly one target: folder, workspace, essentials: true or pinned.");
+    }
+    const items = this.tabs.findAll(tabs);
+    const win = items[0].documentGlobal;
+    if (folder !== undefined) {
+      this.#putInFolder(win, items, this.folder(win, folder));
+    } else if (workspace !== undefined) {
+      const space = this.workspace(win, workspace);
+      for (const tab of items) {
+        this.#release(win, tab);
+        win.gZenWorkspaces.moveTabToWorkspace(tab, space.uuid);
+      }
+    } else if (essentials) {
+      const rejected = items.filter(tab => !win.gZenPinnedTabManager.addToEssentials(tab));
+      if (rejected.length) {
+        throw new ToolError(
+          `Zen did not add ${rejected.map(tab => this.tabs.numberOf(tab)).join(", ")} to the essentials. ` +
+            "They may be full, or the tab uses another container."
+        );
+      }
+    } else {
+      for (const tab of items) {
+        this.#release(win, tab);
+        win.gBrowser[pinned ? "pinTab" : "unpinTab"](tab);
+      }
+    }
+    return { moved: items.map(tab => this.tabs.numberOf(tab)) };
+  }
+
+  /** Takes a tab out of the essentials and out of its folder. */
+  #release(win, tab) {
+    if (tab.hasAttribute("zen-essential")) {
+      win.gZenPinnedTabManager.removeEssentials(tab, false);
+    }
+    while (isFolder(tab.group)) {
+      win.gBrowser.ungroupTab(tab);
+    }
+  }
+
+  async tabClose({ tabs }, ctx) {
+    const items = this.tabs.findAll(tabs);
+    const foreign = items.filter(tab => !this.tabs.isOwn(tab));
+    const win = items[0].documentGlobal;
+    if (foreign.length) {
+      const names = foreign.slice(0, 8).map(tab => `• ${tab.label.slice(0, 80)}`);
+      if (foreign.length > names.length) {
+        names.push("…");
+      }
+      await this.sites.confirm(win, `tabs ${foreign.map(tab => this.tabs.numberOf(tab))}`, this.text("confirmTabs", String(foreign.length), names.join("\n")), ctx);
+    }
+    for (const tab of items) {
+      if (!tab.closing && tab.isConnected) {
+        win.gBrowser.removeTab(tab, { animate: false });
+      }
+    }
+    await sleep(100);
+    const open = items.filter(tab => tab.isConnected && !tab.closing);
+    if (open.length) {
+      throw new ToolError(`Still open: ${open.map(tab => this.tabs.numberOf(tab)).join(", ")}. The page may be asking the user.`);
+    }
+    return { closed: tabs };
+  }
+
+  // Views
+
+  async splitView({ tabs, layout = "columns" }) {
+    const items = this.tabs.findAll(tabs);
+    const win = items[0].documentGlobal;
+    const splitter = win.gZenViewSplitter;
+    if (layout === "none") {
+      const index = splitter._data.findIndex(group => group.tabs.includes(items[0]));
+      if (index < 0) {
+        throw new ToolError("This tab is not in a split view.");
+      }
+      splitter.removeGroup(index);
+      return { split_view: "ended" };
+    }
+    if (!LAYOUTS[layout]) {
+      throw new ToolError(`Unknown layout: ${layout}`);
+    }
+    if (items.length < 2 || items.length > splitter.MAX_TABS) {
+      throw new ToolError(`A split view needs 2 to ${splitter.MAX_TABS} tabs.`);
+    }
+    if (items.some(tab => tab.hasAttribute("zen-essential"))) {
+      throw new ToolError("Essentials cannot be split.");
+    }
+    const spaces = new Set(items.map(tab => tab.getAttribute("zen-workspace-id")));
+    if (spaces.size > 1) {
+      throw new ToolError("The tabs are in different workspaces. Move them to one first.");
+    }
+    const [space] = spaces;
+    if (space && space !== win.gZenWorkspaces.activeWorkspace) {
+      await win.gZenWorkspaces.changeWorkspaceWithID(space);
+    }
+    win.gBrowser.selectedTab = items[0];
+    if (!splitter.splitTabs(items, LAYOUTS[layout])) {
+      throw new ToolError("Zen did not split these tabs.");
+    }
+    return { split_view: tabs, layout };
+  }
+
+  async glanceOpen(url) {
+    const win = await this.tabs.mainWindow();
+    if (!this.tabs.isUsable(win.gBrowser.selectedTab)) {
+      throw new ToolError("Glance needs an open page behind it. Select a tab first.");
+    }
+    if (win.gZenGlanceManager.getFocusedTab(1)) {
+      throw new ToolError("Glance is already open. Close it first.");
+    }
+    const area = win.windowUtils.getBoundsWithoutFlushing(win.gBrowser.tabpanels);
+    const tab = await win.gZenGlanceManager.openGlance({
+      url: url.spec,
+      clientX: area.width / 2,
+      clientY: area.height / 2,
+      width: 10,
+      height: 10,
+      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+    });
+    if (!tab) {
+      throw new ToolError("Zen did not open Glance.");
+    }
+    return tab;
+  }
+
+  async glanceAction(action) {
+    const win = await this.tabs.mainWindow();
+    const glance = win.gZenGlanceManager;
+    const tab = glance.getFocusedTab(1);
+    if (!tab) {
+      throw new ToolError("Glance is not open.");
+    }
+    if (action === "close") {
+      await glance.closeGlance({ onTabClose: true });
+      return { glance: "closed" };
+    }
+    await (action === "split" ? glance.splitGlance() : glance.fullyOpenGlance());
+    return { glance: action === "split" ? "split" : "expanded", tab: this.tabs.numberOf(tab) };
+  }
+
+  async compactMode({ enabled }) {
+    const win = await this.tabs.mainWindow();
+    const manager = win.gZenCompactModeManager;
+    if (manager.preference !== enabled) {
+      manager.preference = enabled;
+      await sleep(600);
+    }
+    if (manager.preference !== enabled) {
+      throw new ToolError("Zen did not change compact mode. Try again in a moment.");
+    }
+    return { compact_mode: enabled };
+  }
+}
+
+function cleanName(name) {
+  const text = String(name).replace(/\s+/g, " ").trim().slice(0, 100);
+  if (!text) {
+    throw new ToolError("The name must not be empty.");
+  }
+  return text;
+}
