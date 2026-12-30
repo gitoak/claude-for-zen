@@ -87,7 +87,8 @@ class SecretTests(PageCase):
         tab = self.zen.ok("tab_open", url=f"{self.site}/phrase.html")["id"]
         try:
             self.zen.ok("click", tab=tab, find="Later")
-            texts = [self.zen.ok("page_text", tab=tab), self.zen.ok("read_page", tab=tab)]
+            # Without the first line: the port in the address can contain any of the short values.
+            texts = [self.zen.ok(tool, tab=tab).split("\n", 1)[1] for tool in ("page_text", "read_page")]
             for word in ("apple", "banana", "cherry", "damson", "elder", "oak", "417"):
                 for text in texts:
                     self.assertNotIn(word, text)
@@ -103,7 +104,7 @@ class SecretTests(PageCase):
             self.zen.ok("click", tab=tab, find="Seed phrase", count=3)
             for keys in ("Enter", "Delete", "Backspace", "a"):
                 self.assertIn("themselves", self.zen.error("key", tab=tab, keys=keys))
-            page = self.zen.ok("read_page", tab=tab)
+            page = self.zen.ok("read_page", tab=tab).split("\n", 1)[1]
             for word in ("inner-secret", "area-secret", "shadow-secret", "07"):
                 self.assertNotIn(word, page)
             self.assertIn("Nothing on the page", self.zen.error("click", tab=tab, find="shadow-secret"))

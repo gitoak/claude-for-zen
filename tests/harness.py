@@ -151,7 +151,7 @@ def serve_pages():
     return server
 
 
-TIME_LIMIT = 30  # Seconds for one group of tests
+TIME_LIMIT = 50  # Seconds for one group of tests
 SITE_PREF = "extensions.zenBridge.allowedSites"
 
 

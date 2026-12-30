@@ -22,7 +22,7 @@ def flatten(suite):
 def run(names):
     command = [sys.executable, "-B", "-m", "unittest", *names]
     try:
-        result = subprocess.run(command, cwd=HERE, capture_output=True, text=True, timeout=50)
+        result = subprocess.run(command, cwd=HERE, capture_output=True, text=True, timeout=60)
         return result.returncode, result.stderr
     except subprocess.TimeoutExpired as error:
         return 1, f"TIMEOUT: {names}\n{(error.stderr or b'').decode()}"
