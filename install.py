@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -126,18 +127,22 @@ def check():
     except (OSError, ValueError, KeyError, TypeError):
         is_known = False
     report(is_known, "Zen can find it.", f"{manifest} is missing or wrong. Run install.py.")
-    sockets = zen_mcp.candidate_sockets()
-    answered = 0
-    for path in sockets:
-        os.environ["ZEN_BRIDGE_SOCKET"] = str(path)
-        try:
-            state = zen_mcp.Zen().ask("status", {})
-        except zen_mcp.ToolError as error:
-            if "not connected" not in str(error):  # Otherwise it is only left over from a Zen that has crashed.
-                answered += 1
-                report(False, "", f"Zen answers, but its extension is another version: {error}")
+    answers = []
+    end = time.monotonic() + 4  # Zen may have been started just now.
+    while not answers and time.monotonic() < end:
+        time.sleep(0.2)
+        os.environ.pop("ZEN_BRIDGE_SOCKET", None)
+        for path in zen_mcp.candidate_sockets():
+            os.environ["ZEN_BRIDGE_SOCKET"] = str(path)
+            try:
+                answers.append(zen_mcp.Zen().ask("status", {}))
+            except zen_mcp.ToolError as error:
+                if "not connected" not in str(error):  # Otherwise it is only left over from a Zen that has crashed.
+                    answers.append(error)
+    for state in answers:
+        if isinstance(state, zen_mcp.ToolError):
+            report(False, "", f"Zen answers, but its extension is another version: {state}")
             continue
-        answered += 1
         version = state["extension"]
         report(version == MANIFEST["version"], f"Zen {state['zen']} (Gecko {state['gecko']}) is connected with Zen Bridge {version}.",
                f"Zen runs Zen Bridge {version}, but this folder has {MANIFEST['version']}. Install the new file and restart Zen.")
@@ -145,7 +150,7 @@ def check():
                f"This Zen does not have: {', '.join(state['missing'])}. Look for a new version of Zen Bridge.")
         if state["paused"]:
             print("note    Access is paused. The Zen Bridge button in Zen turns it on again.")
-    report(answered, "The connection works.", "No Zen with Zen Bridge is running. Start Zen, and see README.md for the extension.")
+    report(answers, "The connection works.", "No Zen with Zen Bridge is running. Start Zen, and see README.md for the extension.")
     return problems
 
 
