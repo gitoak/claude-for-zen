@@ -1,0 +1,3 @@
+{"manifest_version":2,"name":"zen-probe","version":"0.1","browser_specific_settings":{"gecko":{"id":"zen-probe@local.test"}},
+"permissions":["tabs"],"background":{"scripts":["bg.js"]},
+"experiment_apis":{"zenProbe":{"schema":"schema.json","parent":{"scopes":["addon_parent"],"paths":[["zenProbe"]],"script":"api.js"}}}}
