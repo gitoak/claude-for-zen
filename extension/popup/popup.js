@@ -60,9 +60,11 @@ async function render() {
   $("empty").hidden = state.sites.length > 0;
   $("sites").replaceChildren(
     ...state.sites.map(({ origin, decision }) => {
-      const hasScripts = state.scripts.some(entry => entry.origin === origin && entry.decision !== "deny");
-      const detail = text(DECISIONS[decision]);
-      return row(origin, hasScripts ? text("scriptsToo", detail) : detail, () => browser.zenBridge.forgetSite(origin));
+      const has = list => list.some(entry => entry.origin === origin && entry.decision !== "deny");
+      let detail = text(DECISIONS[decision]);
+      detail = has(state.scripts) ? text("scriptsToo", detail) : detail;
+      detail = has(state.sends) ? text("sendsToo", detail) : detail;
+      return row(origin, detail, () => browser.zenBridge.forgetSite(origin));
     })
   );
   $("agent-section").hidden = !state.agents.length && !state.taken.length;
@@ -70,6 +72,10 @@ async function render() {
     ...state.taken.map(tab =>
       row(tab.title, text("takenByYou"), () => browser.zenBridge.giveTab(tab.id), { action: "giveBack" })),
     ...state.agents.flatMap(agentRows)
+  );
+  $("addon-section").hidden = !state.blocked.length;
+  $("addons").replaceChildren(
+    ...state.blocked.map(({ id, name }) => row(name, id, () => browser.zenBridge.allowAddon(id), { action: "trust" }))
   );
   $("trigger-section").hidden = !state.triggers.length;
   $("triggers").replaceChildren(

@@ -73,6 +73,8 @@ Each session, and each subagent that names itself, is an agent with its own colo
 - **Zen asks before big steps:** buttons that pay, delete an account or give access, closing your
   own tabs, deleting workspaces and folders. A yes counts for one press of the button you were
   shown. Triggers can never ask, so they can never do these things.
+- **Zen asks before Claude sends something:** buttons such as Send, Post or Publish, and Enter in a chat. You
+  can say yes once, or for that site until Zen closes.
 - **Scripts need a permission of their own** for each site. No script runs while a password or code is
   filled in. Where one has run, Zen takes no password from you until you load the page again, and tells you
   so. If a password manager fills one in anyway, Claude is locked out of the page, and Zen asks you again
@@ -86,8 +88,8 @@ Each session, and each subagent that names itself, is an agent with its own colo
 
 - Claude sees what a page shows. If a page prints a secret as normal text, only typical keys and
   values of four or more characters from fields that Zen knows to be secret are hidden.
-- Pay and delete buttons are recognised by their English or German label. That Claude asks before
-  sending a message or a form is an instruction to Claude, not a lock.
+- Buttons that pay, delete or send are recognised by their English or German label. A page can give such a
+  button any other name, and some send with an icon that has no name at all.
 - A script has all rights of the page it runs in. Zen stops the usual ways to press pay and delete buttons,
   which helps against mistakes. A script that wants to get around that can: it can send the same request
   itself, or send what the page shows to another server. Allow scripts only where that would be acceptable.
@@ -100,40 +102,23 @@ Each session, and each subagent that names itself, is an agent with its own colo
 
 Needs Linux, Python 3.9 or newer, and Zen 1.28 or newer.
 
-**1. The helper program and the extension**
+**1. Get the files**
 
 ```bash
 git clone https://github.com/gitoak/claude-for-zen
 ```
 
+**2. A Zen just for Claude (recommended)**
+
 ```bash
-python3 claude-for-zen/install.py
+python3 claude-for-zen/install.py --profile
 ```
 
-This copies one file to `~/.local/share/claude-for-zen`, registers it in
-`~/.mozilla/native-messaging-hosts` and builds `dist/zen-bridge.xpi`. The same file is attached to
-each [release](https://github.com/gitoak/claude-for-zen/releases).
+This adds *Zen for Claude* to your applications, with its own logins and history. It has Zen Bridge built in
+and can run next to your own Zen, which stays exactly as it is. If you ever have Zen Bridge in both, Claude
+uses the one that you started last.
 
-**2. Two settings in Zen**
-
-Only privileged extensions reach workspaces and folders, and Mozilla does not sign those for others.
-So open `about:config` and set:
-
-| Setting | Value |
-|---|---|
-| `xpinstall.signatures.required` | `false` |
-| `extensions.experiments.enabled` | `true` |
-
-**This weakens the whole Zen profile.** Zen then also accepts other extensions that nobody has
-checked, including ones with full access to the browser. Only install extensions you trust, or use
-a separate Zen profile for Claude. If you remove Zen Bridge, set both back.
-
-**3. The extension**
-
-Open `about:addons`, click the gear, choose *Install Add-on From File…* and select
-`dist/zen-bridge.xpi`.
-
-**4. The plugin for Claude Code**
+**3. The plugin for Claude Code**
 
 ```bash
 claude plugin marketplace add gitoak/claude-for-zen
@@ -143,16 +128,45 @@ claude plugin marketplace add gitoak/claude-for-zen
 claude plugin install zen@claude-for-zen
 ```
 
-Start a new Claude Code session and try "Which tabs are open in Zen?".
+Start *Zen for Claude* and a new Claude Code session, and try "Which tabs are open in Zen?".
+
+### In your own Zen instead
+
+Choose this if Claude should work with the logins, workspaces and folders that you already have.
+
+1. Run `python3 claude-for-zen/install.py`. It copies one file to `~/.local/share/claude-for-zen`, registers
+   it in `~/.mozilla/native-messaging-hosts` and builds `dist/zen-bridge.xpi`.
+2. Open `about:config` and set `xpinstall.signatures.required` to `false` and
+   `extensions.experiments.enabled` to `true`.
+3. Open `about:addons`, click the gear, choose *Install Add-on From File…* and select `dist/zen-bridge.xpi`.
+4. Install the plugin as above.
+
+**The two settings weaken this Zen profile.** Only privileged extensions reach workspaces and folders, and
+Mozilla does not sign those for others. So Zen has to accept extensions that nobody has checked. While Zen
+Bridge is on, it refuses all others of that kind itself, unless you allow one in its menu. That does not help
+while Zen Bridge is switched off, so set both back if you remove it.
+
+### Check a release
+
+Releases are built by GitHub from the source here, not on somebody's computer. You can check that yourself:
+
+```bash
+gh attestation verify zen-bridge.xpi --repo gitoak/claude-for-zen
+```
+
+`install.py --build` gives exactly the same file from the same source.
 
 ### Update
 
-Pull, run `install.py` again, install the new `dist/zen-bridge.xpi` over the old one, and run
-`claude plugin update zen@claude-for-zen`. Update all three together, then restart Claude Code.
+Update everything together:
+
+1. Pull, and run the same `install.py` command as before.
+2. For your own Zen, also install the new `dist/zen-bridge.xpi` over the old one.
+3. Run `claude plugin update zen@claude-for-zen`, then restart Zen and Claude Code.
 
 ### Uninstall
 
-Remove Zen Bridge in `about:addons`, set the two settings back, then:
+In your own Zen, remove Zen Bridge in `about:addons` and set the two settings back. Then:
 
 ```bash
 python3 claude-for-zen/install.py --uninstall
@@ -163,6 +177,12 @@ claude plugin uninstall zen@claude-for-zen
 ```
 
 ### If it does not work
+
+This tells which part is missing or has another version:
+
+```bash
+python3 claude-for-zen/install.py --check
+```
 
 | Claude says | Do this |
 |---|---|
@@ -193,3 +213,5 @@ python3 tests/run.py
 
 This starts several copies of Zen without a window, each with a throwaway profile and home folder.
 Your own Zen is never touched. Add part of a test name to run only some tests.
+
+GitHub runs them for every change, and every Monday also with the newest Zen.

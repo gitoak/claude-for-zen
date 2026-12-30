@@ -81,6 +81,9 @@ class ZenTests(PageCase):
         self.assertIn("other folders", self.zen.error("folder_delete", folder="Outer"))
 
         self.assertEqual(self.zen.ok("folder_delete", folder="Deep")["tabs"], "kept")
+        # Zen takes a moment to remove it. Until then it must not get in the way.
+        self.assertIn("no folder", self.zen.error("folder_edit", folder=inner["id"], parent="none"))
+        self.assertNotIn("Deep", str(self.zen.ok("tabs_list")))
         self.assertIn("Outer", str(self.zen.ok("tabs_list")))
         text, success, content = self.zen.call_and_answer("accept", "folder_delete", folder="Outer", close_tabs=True)
         self.assertIn("Outer", text)

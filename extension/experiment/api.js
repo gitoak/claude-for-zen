@@ -14,7 +14,7 @@ this.zenBridge = class extends ExtensionAPI {
       Services.io.newURI("modules/", null, this.extension.rootURI)
     );
     const { Bridge } = ChromeUtils.importESModule(`resource://${this.host}/Bridge.sys.mjs`);
-    this.bridge = new Bridge(this.host, (key, ...values) =>
+    this.bridge = new Bridge(this.host, this.extension, (key, ...values) =>
       this.extension.localizeMessage(key, values)
     );
   }
@@ -38,6 +38,7 @@ this.zenBridge = class extends ExtensionAPI {
         forgetSite: async origin => bridge.forgetSite(origin),
         takeTab: async number => bridge.agents.take(number),
         giveTab: async number => bridge.agents.giveBack(number),
+        allowAddon: id => bridge.allowAddon(id),
         removeTrigger: async id => void bridge.triggers.remove(id),
       },
     };

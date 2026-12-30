@@ -4,13 +4,17 @@
  */
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { Cursor } from "./Cursor.sys.mjs";
-import { SECRET_MESSAGE, contentOf, forgetLabels, hasConsequences, isSecret, labelsOf, markSecret, redact } from "./Secrets.sys.mjs";
+import { SECRET_MESSAGE, consequenceIn, contentOf, forgetLabels, isSecret, labelsOf, markSecret, redact, sends } from "./Secrets.sys.mjs";
 
 const MAX_NAME = 120;
 const MAX_VALUE = 200;
+const MAX_BUTTON = 5000;
 const MAX_ELEMENTS = 100000;
 const MAX_PDF_PAGES = 200;
 const PDF_TIME = 5000;
+const PDF_VIEWER = "resource://pdf.js";
+/** The viewers have rights that no website has. */
+const NOT_IN_VIEWER = "Scripts cannot run in Zen's own viewer for PDF and JSON files. page_text reads the whole file.";
 const MIN_SECRET = 4;
 const MAX_SECRETS = 500;
 
@@ -48,6 +52,8 @@ const CLICK_TARGETS = ["button", "a", "summary", "select", "[onclick]", "input:i
 const MAX_BUTTON_TEXT = 60;
 /** Links are often headlines. Only short ones can be a button in disguise. */
 const MAX_LINK_TEXT = 40;
+/** How far around a text field its button for sending can be. */
+const COMPOSER_LEVELS = 6;
 /** Events that a script can send by itself to press something. */
 const PRESS_EVENTS = [
   "click", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "submit",
@@ -84,9 +90,10 @@ const LOCKED_FIELD = "This field cannot be changed.";
 
 /** Thrown before something that the user has to agree to. */
 class ConsentNeeded extends Error {
-  constructor(label) {
+  /** `kind` is "send" for buttons that send or publish something, and "press" for all others. */
+  constructor({ label, kind }) {
     super(`This would press ${JSON.stringify(label)}. Use click for that button, so that the user can decide.`);
-    this.label = label;
+    Object.assign(this, { label, kind });
   }
 }
 
@@ -103,7 +110,7 @@ function rememberSecret(field) {
   const text = contentOf(field);
   // Text on the page can have other line breaks than the field.
   const forms = [text, field.innerText ?? "", ...text.split("\n"), ...(field.innerText ?? "").split("\n")];
-  for (const value of forms.flatMap(form => [form, form.replace(/\s+/g, " ").trim()])) {
+  for (const value of forms.flatMap(form => [form, clean(form)])) {
     if (value.length >= MIN_SECRET) {
       secretValues.add(value);
     }
@@ -122,9 +129,12 @@ function hide(text) {
   return redact(text).replace(/\[(d\d+e\d+)\]/g, "($1)");
 }
 
+/** One line without characters that nobody can see, such as the hyphens that only show at the end of a line. */
+const clean = text => text.replace(/[\u00ad\u200b\u2060\ufeff]/g, "").replace(/\s+/g, " ").trim();
+
 /** Text for Claude: one line, without secrets. */
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const squash = text => hide(text.replace(/\s+/g, " ").trim());
+const squash = text => hide(clean(text));
 const shorten = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text);
 
 export class ZenBridgePageChild extends JSWindowActorChild {
@@ -137,6 +147,8 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   #hasActed = false;
   /** What the user has agreed to. Used up by the first button that it is needed for. */
   #agreed = null;
+  /** Whether the user has allowed Claude to send things on this site. */
+  #maySend = false;
   #cursor = new Cursor();
   /** Name and colour for the pointer, as given with the request. */
   #look = {};
@@ -153,7 +165,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   #hasScript = false;
   #isActing = false;
   /** When the user last clicked or pressed a key here. */
-  #lastReal = 0;
+  #lastReal = -Infinity;
 
   async receiveMessage(message) {
     const reply = await this.#answer(message);
@@ -177,6 +189,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       this.#hasActed = false;
       this.#agreed = data?.agreed ?? null;
       this.#look = data?.look ?? this.#look;
+      this.#maySend = data?.sends ?? this.#maySend;
       // A script could have left something behind that notes what the user types.
       if (this.#guard && this.#hasSecret()) {
         this.#close();
@@ -211,7 +224,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       }
     } catch (error) {
       if (error instanceof ConsentNeeded && !this.#hasActed) {
-        return { value: { consent: error.label } };
+        return { value: { consent: error.label, kind: error.kind } };
       }
       if (!(error instanceof PageError || error instanceof ConsentNeeded)) {
         console.error(error);
@@ -241,11 +254,11 @@ export class ZenBridgePageChild extends JSWindowActorChild {
 
   /** Zen's PDF viewer only draws the pages in view, so ask it for the text of all pages. */
   async #pdfText() {
-    if (this.document.nodePrincipal.originNoSuffix !== "resource://pdf.js") {
+    if (this.document.nodePrincipal.originNoSuffix !== PDF_VIEWER) {
       return null;
     }
     const app = this.#win.wrappedJSObject.PDFViewerApplication;
-    for (const end = Date.now() + PDF_TIME; !app?.pdfDocument && Date.now() < end; ) {
+    for (const end = ChromeUtils.now() + PDF_TIME; !app?.pdfDocument && ChromeUtils.now() < end; ) {
       await sleep(100);
     }
     if (!app?.pdfDocument) {
@@ -614,12 +627,12 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (this.document.readyState === "loading") {
       await new Promise(resolve => this.document.addEventListener("DOMContentLoaded", resolve, { once: true }));
     }
-    const end = Date.now() + MAX_SETTLE;
-    let last = Date.now();
-    const observer = this.#changes(() => (last = Date.now()));
-    while (Date.now() < end) {
+    const end = ChromeUtils.now() + MAX_SETTLE;
+    let last = ChromeUtils.now();
+    const observer = this.#changes(() => (last = ChromeUtils.now()));
+    while (ChromeUtils.now() < end) {
       const busy = this.#requests().some(request => !this.#known.has(request));
-      if (!busy && Date.now() - last >= QUIET_TIME) {
+      if (!busy && ChromeUtils.now() - last >= QUIET_TIME) {
         break;
       }
       await new Promise(resolve => setTimeout(resolve, 15));
@@ -649,10 +662,10 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       const page = squash(this.#textOf(this.#root)).toLowerCase();
       return (wanted === undefined || page.includes(wanted)) && (unwanted === undefined || !page.includes(unwanted));
     };
-    const end = Date.now() + time;
+    const end = ChromeUtils.now() + time;
     let met = check();
-    while (!met && Date.now() < end) {
-      await this.#nextChange(Math.min(500, end - Date.now()));
+    while (!met && ChromeUtils.now() < end) {
+      await this.#nextChange(Math.min(500, end - ChromeUtils.now()));
       met = check();
     }
     return { met, from: first, ...(element && met ? { now: shorten(read(), MAX_VALUE) } : {}) };
@@ -817,6 +830,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       return target;
     }
     const { element } = target;
+    this.#checkViewer(element);
     const button = BUTTONS[data.button ?? "left"];
     if (element.closest("select, option") && button === 0) {
       throw new PageError("Use form_input to choose an option of a select box.");
@@ -827,8 +841,14 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (this.#activated(element).some(entry => entry.localName === "input" && entry.type === "file")) {
       throw new PageError("Files cannot be uploaded. Ask the user to choose the file.");
     }
-    if (button === 1 && !element.closest("a[href]")) {
-      throw new PageError("The middle button only works on links, because it can paste what the user has selected.");
+    if (button === 1) {
+      const link = element.closest("a[href]");
+      if (!link) {
+        throw new PageError("The middle button only works on links, because it can paste what the user has selected.");
+      }
+      this.#useConsent(element);
+      this.#showCursor(target, true);
+      return { open: String(link.href.baseVal ?? link.href) }; // Zen opens the link itself, so the page gets no paste.
     }
     // The user agrees to one click, not to several.
     const count = this.#useConsent(element) ? 1 : data.count ?? 1;
@@ -844,6 +864,18 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       }
     }
     return { done: true };
+  }
+
+  /** Zen shows PDF and JSON files with pages of its own. Their buttons save files and use the user's signatures. */
+  get #isViewer() {
+    return this.document.nodePrincipal.schemeIs("resource");
+  }
+
+  #checkViewer(element) {
+    const isPdf = this.document.nodePrincipal.originNoSuffix === PDF_VIEWER;
+    if (this.#isViewer && (isPdf ? !element?.closest("#viewer") : element?.closest(".toolbar"))) {
+      throw new PageError("The buttons of Zen's own viewer cannot be used. page_text reads the whole file.");
+    }
   }
 
   #mouse({ x, y }, event) {
@@ -887,27 +919,39 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     const first = chain.findIndex(entry => isButton(entry) || isPointer(entry));
     const buttons = first < 0 ? chain : chain.filter((entry, i) => i <= first || isButton(entry) || isPointer(entry));
     const texts = [...more];
+    const names = [];
     for (const entry of buttons) {
       const isLink = entry.closest(CLICK_TARGETS)?.matches("a:not([role=button])");
       const content = entry.localName === "select" ? "" : squash(entry.innerText || entry.textContent || "");
       if (content.length <= (isLink ? MAX_LINK_TEXT : isButton(entry) ? Infinity : MAX_BUTTON_TEXT)) {
         const parts = [...entry.querySelectorAll("img[alt], [aria-label], [title], svg title")].slice(0, 20);
-        texts.push(content.slice(0, 2 * MAX_NAME), this.#name(entry, content), ...[entry, ...parts].flatMap(part =>
-          [part.localName === "title" ? part.textContent : "", ...["aria-label", "title", "alt", "value"].map(name => part.getAttribute(name))]));
+        const own = [content.slice(0, MAX_BUTTON), this.#name(entry, content), ...[entry, ...parts].flatMap(part =>
+          [part.localName === "title" ? part.textContent : "", ...["aria-label", "title", "alt", "value"].map(name => part.getAttribute(name))])];
+        texts.push(...own);
+        if (isButton(entry) && !isLink && entry.localName !== "select" && !isSearch(entry.form)) {
+          names.push(...own);
+        }
       }
     }
-    const labels = texts.map(text => shorten(squash(text ?? ""), MAX_NAME)).filter(hasConsequences);
-    return labels.length ? [...new Set(labels)].slice(0, 3).join(" / ") : null;
+    const labels = texts.map(text => squash(text ?? "")).flatMap(text => {
+      const reason = consequenceIn(text);
+      return !reason ? [] : text.length > MAX_NAME ? `${text.slice(0, MAX_NAME)}… ${reason}` : text;
+    });
+    if (labels.length) {
+      return { label: [...new Set(labels)].slice(0, 3).join(" / "), kind: "press" };
+    }
+    const label = !this.#maySend && names.map(text => squash(text ?? "")).find(sends);
+    return label ? { label, kind: "send" } : null;
   }
 
   /** Stops if the user has to agree first. Returns true if this uses up their agreement. */
   #useConsent(element, more) {
-    const label = this.#consequencesOf(element, more);
-    if (label && label !== this.#agreed) {
-      throw new ConsentNeeded(label);
+    const reason = this.#consequencesOf(element, more);
+    if (reason && reason.label !== this.#agreed) {
+      throw new ConsentNeeded(reason);
     }
-    this.#agreed = label ? null : this.#agreed;
-    return !!label;
+    this.#agreed = reason ? null : this.#agreed;
+    return !!reason;
   }
 
   /** What a key sets off: a button by itself, or with Enter in a field the form's default button. */
@@ -923,6 +967,24 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       return null;
     }
     return this.#defaultButton(field.form);
+  }
+
+  /** In chats, Enter sends the text, although nothing shows that but a button next to the field. */
+  #sendButtonFor(field) {
+    if (!isEditable(field) || field.closest("[role=search]") || field.type === "search") {
+      return null;
+    }
+    let area = field;
+    for (let i = 0; i < COMPOSER_LEVELS && above(area) && above(area) !== this.document.body; i++) {
+      area = above(area);
+      const buttons = [...(area.querySelectorAll?.(KEY_BUTTONS + ", [role=button]") ?? [])].slice(0, 50);
+      const button = buttons.find(entry => entry.checkVisibility() && !isSearch(entry.form) &&
+        [entry.innerText, entry.getAttribute("aria-label"), entry.title, entry.value].some(text => text && sends(text)));
+      if (button) {
+        return button;
+      }
+    }
+    return null;
   }
 
   #defaultButton(form) {
@@ -992,7 +1054,10 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (isChoice && !harmless.includes(key)) {
       throw new PageError("Use form_input to choose something here.");
     }
-    const button = this.#pressedBy(key, field);
+    const button = this.#pressedBy(key, field) ?? (key === "Enter" && !modifiers.shiftKey ? this.#sendButtonFor(field) : null);
+    if (button) {
+      this.#checkViewer(button);
+    }
     const chosen = ["Enter", " "].includes(key) && field?.getAttribute("aria-activedescendant");
     const option = chosen && field.getRootNode().getElementById?.(chosen);
     const usedConsent = !!(button || option) && this.#useConsent(button ?? option, [option?.textContent]);
@@ -1042,11 +1107,12 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     }
     this.#pointAt(field);
     const lines = text.replace(/\r\n?/g, "\n");
-    if (submit || lines.includes("\n")) {
-      const button = this.#pressedBy("Enter", field);
-      const label = button && this.#consequencesOf(button);
-      if (label && label !== this.#agreed) {
-        throw new ConsentNeeded(label); // Before the text is typed, so that the user is asked first.
+    const sendButton = this.#pressedBy("Enter", field) ? null : this.#sendButtonFor(field);
+    if (submit || (lines.includes("\n") && !sendButton)) {
+      const button = this.#pressedBy("Enter", field) ?? sendButton;
+      const reason = button && this.#consequencesOf(button);
+      if (reason && reason.label !== this.#agreed) {
+        throw new ConsentNeeded(reason); // Before the text is typed, so that the user is asked first.
       }
     }
     if (replace) {
@@ -1058,7 +1124,8 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       this.#press("Backspace");
     }
     for (const character of lines) {
-      this.#press(character === "\n" ? "Enter" : character === "\t" ? "Tab" : character);
+      // In a chat, Enter alone would send the first line.
+      this.#press(character === "\n" ? "Enter" : character === "\t" ? "Tab" : character, character === "\n" && sendButton ? { shiftKey: true } : {});
     }
     if (submit) {
       this.#press("Enter");
@@ -1069,6 +1136,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   /** Puts the focus into a text field, or into the one that a component holds. */
   #focus(element) {
     const field = [element, ...element.querySelectorAll(FIELDS)].find(isEditable);
+    this.#checkViewer(field ?? element);
     if (isSecret(element) || holdsSecret(field)) {
       throw new PageError(SECRET_MESSAGE);
     }
@@ -1102,6 +1170,9 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     const usesClipboard = (modifiers.ctrlKey || modifiers.metaKey) && ["c", "v", "x", "Insert"].includes(key.length === 1 ? key.toLowerCase() : key);
     if (usesClipboard || (modifiers.shiftKey && ["Insert", "Delete"].includes(key))) {
       throw new PageError("The clipboard is off limits, because it often holds passwords. Use type instead.");
+    }
+    if (this.#isViewer && Object.keys(modifiers).some(name => name !== "shiftKey")) {
+      throw new PageError("Shortcuts cannot be used in Zen's own viewer. page_text reads the whole file.");
     }
     if (modifiers.altKey && key.length === 1) {
       throw new PageError("Shortcuts with alt can press buttons of the page. Use click instead.");
@@ -1152,6 +1223,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
 
   #set({ ref, value }) {
     const element = this.#element(ref);
+    this.#checkViewer(element);
     if (isSecret(element)) {
       throw new PageError(SECRET_MESSAGE);
     }
@@ -1179,7 +1251,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       for (const type of ["input", "change"]) {
         element.dispatchEvent(new this.#win.Event(type, { bubbles: true }));
       }
-      return { done: true, now: option.label };
+      return { done: true, now: shorten(squash(option.label), MAX_VALUE) };
     }
     if (element.localName === "input" && ["checkbox", "radio"].includes(element.type)) {
       if (typeof value !== "boolean") {
@@ -1197,7 +1269,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       element.focus({ preventScroll: true });
       element.setUserInput(String(value));
       element.dispatchEvent(new this.#win.Event("change", { bubbles: true }));
-      return { done: true, now: shorten(element.value, MAX_VALUE) };
+      return { done: true, now: shorten(squash(element.value), MAX_VALUE) };
     }
     throw new PageError("This is not a form field. Use click or type.");
   }
@@ -1261,12 +1333,15 @@ export class ZenBridgePageChild extends JSWindowActorChild {
 
   /** Runs code in the page itself, as Zen's console does, with the rights of the page. */
   async #script({ code, seconds }) {
+    if (this.#isViewer) {
+      throw new PageError(NOT_IN_VIEWER);
+    }
     if (this.#hasSecret()) {
       throw new PageError("Scripts cannot run while a password or code is filled in on this page.");
     }
     this.#expectScript();
     this.#stopped.clear();
-    this.#lastReal = 0;
+    this.#lastReal = -Infinity;
     const logs = [];
     const { promise, resolve } = Promise.withResolvers();
     const giveUp = () => resolve({ error: `The script did not end within ${seconds} seconds.` });
@@ -1277,10 +1352,10 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       zenDone: value => resolve({ value }),
       zenFail: error => resolve({ error }),
     });
-    const end = Date.now() + seconds * 1000;
+    const end = ChromeUtils.now() + seconds * 1000;
     this.#hasScript = true;
     try {
-      if (!start(code, page, { zenRun: page.makeDebuggeeValue(tools.zenRun) }) || Date.now() > end) {
+      if (!start(code, page, { zenRun: page.makeDebuggeeValue(tools.zenRun) }) || ChromeUtils.now() > end) {
         giveUp(); // Zen has ended an endless loop.
       }
       const { value, error } = await promise;
@@ -1315,19 +1390,20 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     const element = target?.nodeType === 3 ? target.parentElement : target;
     if (event.isTrusted && event.type !== "submit") {
       // What the page does in answer to a real click may pass, but not if Claude made a click without agreement.
-      this.#lastReal = !this.#isActing || this.#agreed ? Date.now() : this.#lastReal;
+      this.#lastReal = !this.#isActing || this.#agreed ? ChromeUtils.now() : this.#lastReal;
       return;
     }
-    const isAnswer = Date.now() - this.#lastReal < (this.#hasScript ? REACTION_TIME_IN_SCRIPT : REACTION_TIME);
+    const isAnswer = ChromeUtils.now() - this.#lastReal < (this.#hasScript ? REACTION_TIME_IN_SCRIPT : REACTION_TIME);
     if (element?.nodeType !== 1 || element.ownerDocument !== this.document || isAnswer) {
       return;
     }
     const button = event.type === "submit" ? event.submitter ?? this.#defaultButton(element) : element;
-    const label = button && PRESS_EVENTS.includes(event.type) && this.#consequencesOf(button);
-    if (label) {
+    const reason = button && PRESS_EVENTS.includes(event.type) && this.#consequencesOf(button);
+    // Many pages send forms by themselves now and then, so that only counts while the script runs.
+    if (reason && (reason.kind === "press" || this.#hasScript)) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      this.#stopped.add(label);
+      this.#stopped.add(reason.label);
       if (!this.#hasScript) {
         this.#notify(button, this.#notices.press);
       }
@@ -1401,6 +1477,8 @@ const KEY_BOXES = "input:is([type=checkbox], [type=radio])";
 /** The next element outwards as it is drawn, across components. */
 const above = node => node.openOrClosedAssignedSlot ?? node.parentNode ?? node.host;
 const NO_TEXT = ["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color", "hidden"];
+
+const isSearch = form => !!form && (form.matches("[role=search]") || !!form.querySelector("input[type=search]"));
 
 function isEditable(element) {
   return !!element && (element.isContentEditable || element.localName === "textarea" ||

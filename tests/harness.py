@@ -168,7 +168,11 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def serve_pages():
-    handler = functools.partial(QuietHandler, directory=ROOT / "tests/pages")
+    return serve_folder(ROOT / "tests/pages")
+
+
+def serve_folder(folder):
+    handler = functools.partial(QuietHandler, directory=folder)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -176,6 +180,7 @@ def serve_pages():
 
 TIME_LIMIT = 50  # Seconds for one group of tests
 SITE_PREF = "extensions.zenBridge.allowedSites"
+SEND_PREF = "extensions.zenBridge.sendSites"
 
 
 class ZenSession:
@@ -204,6 +209,7 @@ class ZenSession:
             "security.dialog_enable_delay": 0,
             "intl.locale.requested": language,
             SITE_PREF: json.dumps(list(allowed)),
+            SEND_PREF: json.dumps(list(allowed)),
             # Zen's hints for new users lie over the page and would take the clicks of the user.
             "zen.developer-mode.show-callout": False,
             "zen.site-data-panel.show-callout": False,

@@ -2,7 +2,8 @@
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
 
-const ANSWER_TIMEOUT = 150000;
+/** How long a call waits for the user. The question stays open after that, and the next call gets the answer. */
+const answerTime = () => Services.prefs.getIntPref("extensions.zenBridge.answerSeconds", 150) * 1000;
 const LATE_ANSWER = 120000;
 
 const { prompt } = Services;
@@ -54,6 +55,11 @@ export class Sites {
   forget(origin) {
     this.#always = this.#always.filter(entry => entry !== origin);
     this.#session.delete(origin);
+    this.#open.delete(origin); // An old answer that nobody has used yet must not allow it again.
+  }
+
+  allow(origin) {
+    this.#session.set(origin, "session");
   }
 
   /** Returns "allowed", "denied" or "unanswered". Without `ask`, sites nobody has decided on count as denied. */
@@ -99,9 +105,9 @@ export class Sites {
   /**
    * Asks before something that cannot be taken back. Throws if the user does not agree.
    * Each agreement counts for one call. `id` names exactly what the user agrees to, so that an answer
-   * that comes too late can only be used for the same thing.
+   * that comes too late can only be used for the same thing. Returns true if the user chose `always` instead of yes.
    */
-  async confirm(win, id, text, { ask, agent, title = "confirmTitle", yes = "confirmYes", no = "confirmNo" }) {
+  async confirm(win, id, text, { ask, agent, title = "confirmTitle", yes = "confirmYes", no = "confirmNo", always }) {
     if (!ask) {
       throw new ToolError("This needs the user's agreement, and a trigger cannot ask for it.");
     }
@@ -110,7 +116,7 @@ export class Sites {
       text = `${text}\n\n${this.#text("askedBy", agent.name)}`;
     }
     const question = this.#unanswered.get(id) ??
-      showDialog(win, { title: this.#text(title), text, buttons: [this.#text(yes), this.#text(no)] });
+      showDialog(win, { title: this.#text(title), text, buttons: [yes, no, ...(always ? [always] : [])].map(key => this.#text(key)) });
     this.#unanswered.delete(id);
     const button = await withTimeout(question, "unanswered");
     if (button === "unanswered") {
@@ -119,9 +125,10 @@ export class Sites {
       question.then(() => setTimeout(forget, LATE_ANSWER), forget);
       throw new ToolError("Zen is asking the user. There is no answer yet. Tell the user, then try again.");
     }
-    if (button !== 0) {
+    if (button !== 0 && !(always && button === 2)) {
       throw new ToolError("The user refused. Do not try this another way.");
     }
+    return button === 2;
   }
 }
 
@@ -149,6 +156,6 @@ async function showDialog(win, { title, text, buttons }) {
 
 function withTimeout(promise, fallback) {
   const { promise: late, resolve } = Promise.withResolvers();
-  const timer = setTimeout(() => resolve(fallback), ANSWER_TIMEOUT);
+  const timer = setTimeout(() => resolve(fallback), answerTime());
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }

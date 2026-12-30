@@ -64,13 +64,35 @@ const CONSEQUENCES = new RegExp(
   "iu"
 );
 
+/** Labels of buttons that send or publish something. On links, these words are only names of pages. */
+const SENDING = new RegExp(
+  `${START}(${[
+    "send|submit|post|repost|publish|tweet|comment|invite|merge|reply all",
+    "(ab|ver)?senden|(ab|ver)schicken|einreichen|veröffentlichen|posten|kommentieren|einladen|allen antworten",
+  ].join("|")})${END}`,
+  "iu"
+);
+const MAX_SENDING = 40;
+
 export const SECRET_MESSAGE =
   "This field is for a password, a code, a key or card data. Ask the user to fill it in themselves.";
 
 export const redact = text => text.replace(KEYS, "[hidden key]");
 
-/** True for buttons that spend money, delete an account or hand out access. */
-export const hasConsequences = label => CONSEQUENCES.test(label);
+/** German pages use invisible hyphens in long words. Such characters must not hide a word from these rules. */
+const plain = text => text.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "");
+
+/** The part of a label that shows that a button spends money, deletes an account or hands out access. Or null. */
+export function consequenceIn(label) {
+  const text = plain(label);
+  const found = CONSEQUENCES.exec(text);
+  return found && text.slice(Math.max(0, found.index - 30), found.index + found[0].length + 30);
+}
+
+export function sends(label) {
+  const text = plain(label);
+  return text.length <= MAX_SENDING && SENDING.test(text);
+}
 
 export function isVault(host) {
   return VAULTS.some(vault => host === vault || host.endsWith(`.${vault}`));
@@ -151,5 +173,5 @@ function hasSecretName(element) {
 
 /** "cardNumber" and "card_number" become "card Number" and "card number". */
 function words(text) {
-  return text.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[\s_\-.:[\]]+/g, " ").trim();
+  return plain(text).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[\s_\-.:[\]]+/g, " ").trim();
 }

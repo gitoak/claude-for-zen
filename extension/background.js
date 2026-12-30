@@ -16,7 +16,11 @@ function connect() {
       return browser.zenBridge.endSession(gone);
     }
     const reply = await browser.zenBridge.call(method, params, { client, agent });
-    port.postMessage({ id, ...reply });
+    try {
+      port.postMessage({ id, ...reply });
+    } catch (error) {
+      console.error(error); // The helper program has ended meanwhile, so nobody waits for this answer.
+    }
   });
 
   port.onDisconnect.addListener(() => {

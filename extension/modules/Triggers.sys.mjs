@@ -95,8 +95,8 @@ export class Triggers {
   async next(id, seconds, { agent, call }) {
     const trigger = this.#get(id, agent);
     const runs = trigger.reported ?? 0;
-    const end = Date.now() + seconds * 1000;
-    while (trigger.runs === runs && trigger.state === "waiting" && Date.now() < end && !call.stopped) {
+    const end = ChromeUtils.now() + seconds * 1000;
+    while (trigger.runs === runs && trigger.state === "waiting" && ChromeUtils.now() < end && !call.stopped) {
       await sleep(50);
     }
     trigger.reported = trigger.runs;

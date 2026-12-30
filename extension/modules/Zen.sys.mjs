@@ -5,7 +5,8 @@ import { containerName } from "./Tabs.sys.mjs";
 
 const LAYOUTS = { columns: "vsep", rows: "hsep", grid: "grid" };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const isFolder = element => !!element?.isZenFolder;
+/** Even an empty folder has a hidden tab. Without it, Zen is just removing the folder, which takes a moment. */
+const isFolder = element => !!element?.isZenFolder && element.tabs.length > 0;
 const isSplit = element => !!element?.hasAttribute?.("split-view-group");
 
 export class Zen {
@@ -109,7 +110,7 @@ export class Zen {
         if (tabs.length) {
           items.push({ split_view: tabs });
         }
-      } else if (win.gBrowser.isTabGroup(child)) {
+      } else if (win.gBrowser.isTabGroup(child) && child.tabs.length) {
         items.push({ group: child.label, items: this.#describeItems(win, child.tabs, view) });
       }
     }

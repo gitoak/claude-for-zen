@@ -45,6 +45,12 @@
         "parameters": [{ "name": "origin", "type": "string" }]
       },
       {
+        "name": "allowAddon",
+        "type": "function",
+        "async": true,
+        "parameters": [{ "name": "id", "type": "string" }]
+      },
+      {
         "name": "removeTrigger",
         "type": "function",
         "async": true,

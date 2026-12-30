@@ -103,6 +103,45 @@ class ConnectionTests(unittest.TestCase):
                     self.assertIn("error", json.loads(reply))
         self.assertIn("workspaces", self.zen.ok("tabs_list"))
 
+    def test_broken_characters_and_broken_input_do_not_cost_an_answer(self):
+        tab = self.zen.ok("tab_open", url=self.page)["id"]
+        self.zen.in_page(tab, "w => { w.document.querySelector('h1').textContent = 'Half \\ud83d emoji'; }")
+        self.assertRegex(self.zen.ok("page_text", tab=tab), "Half . emoji")
+        self.assertIn("There is no folder", self.zen.error("folder_edit", folder="\ud800"))
+        stdin = self.zen.mcp.process.stdin
+        for line in (b"[" * 200000, b'{"\xff\xfe', b"[]", b"null", b'{"id": 1}'):
+            stdin.buffer.write(line + b"\n")
+        stdin.buffer.flush()
+        self.assertIn("workspaces", self.zen.ok("tabs_list"))
+        self.zen.ok("tab_close", tabs=[tab])
+
+    def test_deep_input_on_the_socket_only_ends_its_own_connection(self):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(self.zen.sockets()[0]))
+            client.sendall(b"[" * 200000 + b"\n" + b'{"id": 1, "method": "tabs_list"}\n')
+            client.settimeout(5)
+            self.assertIn(b"workspaces", client.recv(100000))
+        self.assertIn("workspaces", self.zen.ok("tabs_list"))
+
+    def test_a_session_that_does_not_read_blocks_nobody(self):
+        """As after Ctrl+Z in a terminal."""
+        with socket.socket(socket.AF_UNIX) as stuck:
+            stuck.connect(str(self.zen.sockets()[0]))
+            stuck.settimeout(10)
+
+            def send(number, method, **params):
+                stuck.sendall(json.dumps({"id": number, "method": method, "params": params}).encode() + b"\n")
+            send(1, "tab_open", url=self.page)
+            tab = json.JSONDecoder().raw_decode(json.loads(stuck.recv(100000))["result"])[0]["id"]
+            self.zen.in_page(tab, "w => { w.document.body.textContent = 'long text '.repeat(19000); }")
+            for number in range(2, 14):
+                send(number, "page_text", tab=tab, max_chars=200000)
+            time.sleep(2)
+            start = time.time()
+            self.assertIn("workspaces", self.zen.ok("tabs_list"))
+            self.assertLess(time.time() - start, 3)
+        self.zen.call("tab_close", tabs=[tab])
+
     def test_very_long_text(self):
         tab = self.zen.ok("tab_open", url=self.page)["id"]
         info = self.zen.ok("form_input", tab=tab, find="Notes", value="a long text " * 15000)
@@ -134,7 +173,14 @@ class ConnectionTests(unittest.TestCase):
     def test_unloaded_and_crashed_tabs(self):
         tab = self.zen.ok("tab_open", url=self.page)["id"]
         find = "const tab = bridge.tabs.find(arguments[0]);"
-        self.zen.bridge(f"{find} return gBrowser.prepareDiscardBrowser(tab).then(() => gBrowser.discardBrowser(tab, true))", tab)
+        unload = f"{find} return gBrowser.prepareDiscardBrowser(tab).then(() => gBrowser.discardBrowser(tab, true))"
+        for _ in range(12):  # Now and then, Zen starts to load the page only a moment later.
+            self.zen.bridge(unload, tab)
+            self.zen.ok("tab_select", tab=tab)
+            self.assertIn("Order form", self.zen.ok("page_text", tab=tab))
+            self.zen.ok("tab_close", tabs=[tab])
+            tab = self.zen.ok("tab_open", url=self.page)["id"]
+        self.zen.bridge(unload, tab)
         [entry] = [t for w in self.zen.ok("tabs_list")["workspaces"] for t in w["tabs"] if t["id"] == tab]
         self.assertTrue(entry["unloaded"])
         self.assertIn("tab_select", self.zen.error("page_text", tab=tab))

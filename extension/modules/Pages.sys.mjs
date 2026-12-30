@@ -52,11 +52,12 @@ export class Pages {
     }
   };
 
-  constructor({ host, tabs, sites, scripts, agents, text }) {
+  constructor({ host, tabs, sites, scripts, sends, agents, text }) {
     this.#host = host;
     this.tabs = tabs;
     this.sites = sites;
     this.scripts = scripts;
+    this.sends = sends;
     this.agents = agents;
     this.text = text;
     ZenBridgePageParent.onSecret = global => this.#closeScripts(global);
@@ -200,10 +201,14 @@ export class Pages {
     }
   }
 
-  /** A new tab shows an empty page until the first answer arrives. */
-  async #leaveBlank({ linkedBrowser: browser }) {
-    const end = Date.now() + LOAD_TIMEOUT;
-    while (browser.currentURI?.spec === "about:blank" && browser.webProgress?.isLoadingDocument && Date.now() < end) {
+  /** A new tab shows an empty page until the first answer arrives, and so does one that was not loaded. */
+  async #leaveBlank(tab) {
+    const end = ChromeUtils.now() + LOAD_TIMEOUT;
+    const browser = tab.linkedBrowser;
+    const isBlank = () => [browser.currentURI, browser.browsingContext?.currentWindowGlobal?.documentURI]
+      .some(uri => uri?.spec === "about:blank");
+    const isComing = () => browser.webProgress?.isLoadingDocument || tab.documentGlobal.SessionStore?.isTabRestoring?.(tab);
+    while (!tab.closing && isBlank() && isComing() && ChromeUtils.now() < end) {
       await sleep(20);
     }
   }
@@ -219,10 +224,10 @@ export class Pages {
       throw new ToolError("This belongs to a site that you may not use yet.");
     }
     const { promise: stopped, resolve: stop } = Promise.withResolvers();
-    const end = Date.now() + time;
+    const end = ChromeUtils.now() + time;
     // A page that shows a dialog stands still. Notice that early instead of waiting for the time limit.
     const watcher = async () => {
-      while (Date.now() < end) {
+      while (ChromeUtils.now() < end) {
         await sleep(200);
         if (openDialogs(global.browsingContext?.top.embedderElement)) {
           return stop("dialog");
@@ -262,9 +267,9 @@ export class Pages {
 
   /** Waits until a page has loaded far enough to be used, and has reacted to what was done. */
   async #settle(tab, watch) {
-    const end = Date.now() + LOAD_TIMEOUT;
+    const end = ChromeUtils.now() + LOAD_TIMEOUT;
     const browser = tab.linkedBrowser;
-    while (Date.now() < end && !tab.closing && !openDialogs(browser)) {
+    while (ChromeUtils.now() < end && !tab.closing && !openDialogs(browser)) {
       const global = browser.browsingContext?.currentWindowGlobal;
       if (watch.isNavigating(browser) || !global) {
         await sleep(15);
@@ -291,8 +296,8 @@ export class Pages {
     const watch = new Loads(win);
     try {
       const tab = await action();
-      const end = Date.now() + MAX_START;
-      while (address && !watch.hasStarted(tab.linkedBrowser, address) && Date.now() < end) {
+      const end = ChromeUtils.now() + MAX_START;
+      while (address && !watch.hasStarted(tab.linkedBrowser, address) && ChromeUtils.now() < end) {
         await sleep(5);
       }
       if (wait) {
@@ -339,10 +344,12 @@ export class Pages {
     win.gBrowser.selectedTab = tab;
   }
 
-  async select({ tab: number }) {
+  async select({ tab: number }, ctx) {
     const tab = this.tabs.find(number);
+    this.#checkAgent(tab, ctx);
     await this.#during(tab.documentGlobal, async () => {
       await this.bringToFront(tab);
+      await this.#leaveBlank(tab);
       return tab;
     });
     return this.tabs.describe(tab);
@@ -356,7 +363,12 @@ export class Pages {
     if (steps[to] === false) {
       throw new ToolError(`This tab cannot go ${to}.`);
     }
-    if (!steps[to]) {
+    if (!this.tabs.isOwn(tab) && isWeb(browser.currentURI)) {
+      await this.allow(browser.currentURI, tab.documentGlobal, ctx); // The user could lose what they have typed there.
+    }
+    if (steps[to]) {
+      await this.allow(nextIn(browser, to), tab.documentGlobal, ctx);
+    } else {
       const uri = parseUrl(to);
       await this.allow(uri, tab.documentGlobal, ctx);
       load = () =>
@@ -364,6 +376,7 @@ export class Pages {
           triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
         });
     }
+    this.#checkAgent(tab, ctx); // The user may have taken a long time to answer.
     const go = () => this.#during(tab.documentGlobal, async () => {
       this.#show(tab);
       load();
@@ -589,6 +602,9 @@ export class Pages {
     let value;
     const report = await this.#operate(tab, ctx, async () => {
       value = await this.#send(target, name, data, ctx);
+      if (value.open) {
+        await this.#openLink(value.open, tab, target, ctx);
+      }
     }, { wait: name !== "hover" });
     if (value.now !== undefined) {
       report.value = value.now;
@@ -597,6 +613,21 @@ export class Pages {
       report.position = value.position;
     }
     return report;
+  }
+
+  /** Opens a link next to its page, as the middle button does. */
+  async #openLink(address, tab, global, ctx) {
+    const uri = parseUrl(address);
+    const win = tab.documentGlobal;
+    await this.allow(uri, win, ctx);
+    const opened = win.gBrowser.addTab(uri.spec, {
+      triggeringPrincipal: global.documentPrincipal, userContextId: tab.userContextId, openerBrowser: tab.linkedBrowser,
+    });
+    opened.openerTab = tab;
+    const space = tab.getAttribute("zen-workspace-id");
+    if (space && opened.getAttribute("zen-workspace-id") !== space) {
+      win.gZenWorkspaces.moveTabToWorkspace(opened, space);
+    }
   }
 
   /** Runs something in a tab and reports what came of it, with the tabs that the page has opened. */
@@ -630,6 +661,9 @@ export class Pages {
   /** Runs code in the page. The user agrees to that for each site. */
   async runScript({ tab: number, code, seconds = 10 }, ctx) {
     const { tab, browser, global } = await this.page(number, ctx);
+    if (!global.documentPrincipal.isContentPrincipal || !isWeb(global.documentPrincipal.URI)) {
+      throw new ToolError("Scripts can only run in pages of websites, not in Zen's own viewer for PDF and JSON files. page_text reads the whole file.");
+    }
     const site = siteOf(ownerOf(global));
     const checkSecrets = async () => {
       for (const other of reachable(global)) {
@@ -658,7 +692,7 @@ export class Pages {
     const { page: news, ...info } = await this.#operate(tab, ctx, async () => {
       const timer = setTimeout(() => endHang(browser), (seconds + 1) * 1000);
       try {
-        reply = await this.#ask(global, "script", { code, seconds, look: lookOf(ctx) }, seconds * 1000 + PAGE_TIMEOUT);
+        reply = await this.#ask(global, "script", { code, seconds, look: lookOf(ctx), sends: this.#maySend(global) }, seconds * 1000 + PAGE_TIMEOUT);
         // Something secret may have come meanwhile, also into another page. Then the answer could hold it.
         await checkSecrets();
         if (!this.scripts.isAllowed(site)) {
@@ -698,19 +732,32 @@ export class Pages {
     }
   }
 
+  #maySend(global) {
+    const uri = ownerOf(global);
+    return !!uri && this.sends.isAllowed(siteOf(uri));
+  }
+
   /** Follows the action into frames, and asks the user where that is needed. */
   async #send(target, name, data, ctx) {
     data = { ...data, look: lookOf(ctx) };
-    let value = await this.#ask(target, name, data);
+    const ask = () => this.#ask(target, name, { ...data, sends: this.#maySend(target) });
+    let value = await ask();
     for (let hops = 0; (value.frame || value.consent) && hops < 12; hops++) {
       if (value.consent) {
         const uri = ownerOf(target);
-        await this.sites.confirm(
+        const isSending = value.kind === "send" && !!uri;
+        const always = await this.sites.confirm(
           target.browsingContext.topChromeWindow,
           `${name} ${target.innerWindowId} ${value.consent} ${JSON.stringify({ ...data, look: undefined })}`,
-          this.text("confirmClick", String(value.consent).slice(0, 400), uri ? siteOf(uri) : "?"),
-          { ...ctx, yes: "confirmClickYes", no: "confirmClickNo", title: "confirmClickTitle" }
+          this.text(isSending ? "confirmSend" : "confirmClick", String(value.consent).slice(0, 400), uri ? siteOf(uri) : "?"),
+          {
+            ...ctx, yes: "confirmClickYes", no: "confirmClickNo", title: "confirmClickTitle",
+            always: isSending ? "confirmSendAlways" : undefined,
+          }
         );
+        if (always) {
+          this.sends.allow(siteOf(uri));
+        }
         data = { ...data, agreed: value.consent };
       } else {
         target = this.#frame(value.frame, target);
@@ -720,7 +767,7 @@ export class Pages {
         await this.#allowFrame(target, ctx);
         data = { ...data, ref: undefined, agreed: undefined, x: value.x, y: value.y };
       }
-      value = await this.#ask(target, name, data);
+      value = await ask();
     }
     this.#movePointer(target);
     if (value.consent || value.frame) {
@@ -731,7 +778,7 @@ export class Pages {
 
   /** Finds an element by its name in the page and its frames. Waits a moment for it to appear. */
   async #findRef(global, find) {
-    const end = Date.now() + FIND_TIMEOUT;
+    const end = ChromeUtils.now() + FIND_TIMEOUT;
     for (;;) {
       const results = [];
       for (const context of global.browsingContext.getAllBrowsingContextsInSubtree()) {
@@ -758,7 +805,7 @@ export class Pages {
         const list = matches.slice(0, 10).map(match => `- ${match.line}`).join("\n");
         throw new ToolError(`${matches.length} elements match "${find}". Use the ref of one of them:\n${list}`);
       }
-      if (Date.now() > end) {
+      if (ChromeUtils.now() > end) {
         throw new ToolError(`Nothing on the page matches "${find}". Call read_page to see what is there.`);
       }
       await sleep(100);
@@ -770,9 +817,9 @@ export class Pages {
     if ([text, gone, url, changed].every(condition => condition === undefined)) {
       throw new ToolError("Give at least one of text, gone, url and changed.");
     }
-    const end = Date.now() + Math.min(seconds, MAX_WAIT) * 1000;
+    const end = ChromeUtils.now() + Math.min(seconds, MAX_WAIT) * 1000;
     let from;
-    while (Date.now() < end && !isStopped()) {
+    while (ChromeUtils.now() < end && !isStopped()) {
       const { tab, browser, global } = await this.page(number, ctx);
       if (url !== undefined && !displayUrl(browser.currentURI).includes(url)) {
         await sleep(50);
@@ -782,7 +829,7 @@ export class Pages {
         return { met: true, ...(await this.#report(tab, ctx)) };
       }
       const target = changed ? this.#globalOf(changed, browser) : global;
-      const time = Math.min(2000, Math.max(0, end - Date.now()));
+      const time = Math.min(2000, Math.max(0, end - ChromeUtils.now()));
       try {
         const reply = await this.#ask(target, "wait", { text, gone, changed, from, time }, time + PAGE_TIMEOUT);
         ({ from } = reply);
@@ -904,6 +951,13 @@ function endHang(browser) {
 
 const hasCrashed = tab => tab.hasAttribute("pending") ||
   !!tab.linkedBrowser.browsingContext?.currentWindowGlobal?.documentURI.spec.startsWith("about:tabcrashed");
+
+/** The address that a tab goes to with back, forward or reload. */
+function nextIn(browser, to) {
+  const history = browser.browsingContext.sessionHistory;
+  const step = { back: -1, forward: 1 }[to];
+  return step ? history.getEntryAtIndex(history.index + step).URI : browser.currentURI;
+}
 
 /** Returns why a page is off limits, whatever the user says. */
 function whyForbidden(uri) {

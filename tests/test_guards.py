@@ -2,6 +2,7 @@
 import unittest
 
 from base import PageCase
+from harness import SEND_PREF
 from test_secrets import darkest_boxes
 
 
@@ -93,6 +94,72 @@ class ConsentTests(PageCase):
         self.assertIn("Pay now", text)
         self.assertIn(self.site, text)
         self.assertIn("PRESSED f1", content["page"])
+
+
+class SendingTests(PageCase):
+    """What others can read needs a yes, once or for the site until Zen closes."""
+
+    page = "chat.html"
+    prefs = {SEND_PREF: "[]"}
+
+    def tearDown(self):
+        super().tearDown()
+        self.zen.bridge("bridge.sends.forget(arguments[0])", self.site)
+
+    def page_text(self):
+        return self.zen.ok("page_text", tab=self.tab)
+
+    def test_buttons(self):
+        for find, label in (("Send feedback", None), ('button "Send"', "Send"), ("Veröffentlichen", "Veröffentlichen")):
+            with self.subTest(find):
+                if label:
+                    text, success, _ = self.zen.call_and_answer("cancel", "click", tab=self.tab, find=find)
+                    self.assertIn(f"“{label}” on {self.site}", text)
+                    self.assertIn("in your name", text)
+                    self.assertFalse(success)
+                    self.assertIn("Nothing sent", self.page_text())
+        _, success, content = self.zen.call_and_answer("accept", "click", tab=self.tab, find='button "Send"')
+        self.assertIn("SENT 1", content["page"])
+        _, success, _ = self.zen.call_and_answer("cancel", "click", tab=self.tab, find='button "Send"')  # Yes was for once.
+        self.assertFalse(success)
+
+    def test_links_and_searches_send_nothing(self):
+        self.zen.ok("type", tab=self.tab, find="Words", text="x", submit=True)
+        self.assertIn("Searched", str(self.zen.ok("tabs_list")))
+        self.zen.ok("type", tab=self.tab, find="Notes", text="one\ntwo")
+        self.assertIn("form.html", self.zen.ok("click", tab=self.tab, find="Send feedback")["url"])
+
+    def test_enter_in_a_chat(self):
+        self.zen.ok("type", tab=self.tab, find="Message", text="one\ntwo")  # Not sent, although it has two lines.
+        self.assertIn("Nothing sent", self.page_text())
+        text, success, _ = self.zen.call_and_answer("cancel", "key", tab=self.tab, keys="Enter")
+        self.assertIn("“Send”", text)
+        self.assertFalse(success)
+        _, _, content = self.zen.call_and_answer("accept", "type", tab=self.tab, find="Message", text="!", submit=True)
+        self.assertIn("SENT 1", content["page"])
+        self.assertIn("two", content["page"])
+
+    def test_until_zen_closes(self):
+        _, success, _ = self.zen.call_and_answer("extra1", "click", tab=self.tab, find='button "Send"')
+        self.assertTrue(success)
+        self.zen.ok("type", tab=self.tab, find="Subject", text="x", submit=True)
+        self.zen.ok("type", tab=self.tab, find="Message", text="x", submit=True)
+        self.assertIn("SENT 3", self.page_text())
+        self.assertIn("also sending", str(self.zen.menu()))
+        self.zen.bridge("bridge.forgetSite(arguments[0])", self.site)
+        self.zen.bridge("bridge.sites.allow(arguments[0])", self.site)
+        _, success, _ = self.zen.call_and_answer("cancel", "click", tab=self.tab, find='button "Send"')
+        self.assertFalse(success)
+
+    def test_triggers_and_scripts_cannot_send(self):
+        created = self.zen.ok("trigger_create", name="x", tab=self.tab, when={"text": "Nothing sent"},
+                              steps=[{"do": "click", "find": 'button "Send"'}])
+        log = str(self.zen.ok("wait_for", trigger=created["trigger"], seconds=5))
+        self.assertIn("needs the user's agreement", log)
+        self.zen.bridge("bridge.scripts.allow(arguments[0])", self.site)
+        result = self.zen.ok("run_js", tab=self.tab, code="document.querySelector('[aria-label=Send]').click()")
+        self.assertIn("Not pressed", str(result))
+        self.assertIn("Nothing sent", self.page_text())
 
 
 class TrickTests(PageCase):

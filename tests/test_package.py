@@ -27,8 +27,21 @@ class PackageTests(unittest.TestCase):
         bridge, params = self.read("extension/modules/Bridge.sys.mjs"), self.read("extension/modules/Params.sys.mjs")
         for tool in tools.TOOLS:
             self.assertRegex(bridge, rf"\n    {tool['name']}: ")
-            for name in set(tool["inputSchema"]["properties"]) - {"agent"}:  # The MCP server handles that one.
+            names = set(tool["inputSchema"]["properties"]) - {"agent"}  # The MCP server handles that one.
+            for name in names:
                 self.assertRegex(params, rf"\b{name}: ", f"{tool['name']}.{name}")
+            taken = re.search(rf"\b{tool['name']}: \"([^\"]*)\"", params)
+            self.assertEqual(set(taken[1].split()), names, tool["name"])
+
+    def test_changelog(self):
+        self.assertIn(f"\n## {zen_mcp.VERSION}\n", self.read("CHANGELOG.md"))
+
+    def test_no_duration_depends_on_the_clock(self):
+        """Somebody can set the clock of the computer back. Only triggers end at a time of day."""
+        for path in (ROOT / "extension/modules").glob("*.mjs"):
+            if path.name != "Triggers.sys.mjs":
+                lines = [line for line in path.read_text().splitlines() if "Date.now()" in line and "toLocaleTimeString" not in line]
+                self.assertEqual(lines, [], path.name)
 
     def test_translations(self):
         english, german = (json.loads(self.read(f"extension/_locales/{language}/messages.json")) for language in ("en", "de"))

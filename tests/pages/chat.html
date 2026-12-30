@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Chat page</title>
+<p><a href="form.html">Send feedback</a> <a href="form.html" role="button">Post a job</a></p>
+<div role="dialog" aria-label="Chat">
+  <div><div contenteditable role="textbox" aria-label="Message" id="editor" style="min-height:20px;border:1px solid"></div></div>
+  <div><button aria-label="Send" onclick="send()"><svg width="9" height="9"></svg></button></div>
+</div>
+<form id="mail"><textarea aria-label="Mail text"></textarea><input aria-label="Subject"><button>Veröffent&shy;lichen</button></form>
+<form role="search"><input aria-label="Words"><button>Submit</button></form>
+<label>Notes <textarea id="notes"></textarea></label>
+<p id="out">Nothing sent</p>
+<script>
+  let n = 0;
+  const say = text => { document.getElementById("out").textContent = `SENT ${++n} ${text}`; };
+  const editor = document.getElementById("editor");
+  const send = () => { say(JSON.stringify(editor.innerText.trim())); editor.textContent = ""; };
+  editor.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); }
+  });
+  document.addEventListener("submit", event => {
+    event.preventDefault();
+    if (event.target.id === "mail") { say("mail"); } else { document.title = "Searched"; }
+  });
+</script>
+</html>

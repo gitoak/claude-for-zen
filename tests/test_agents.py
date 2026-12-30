@@ -32,7 +32,7 @@ class AgentCase(PageCase):
         self.zen.call("tab_release", agent=name)
         self.zen.bridge("""
             const main = bridge.agents.ownerOf(arguments[0]);
-            bridge.agents.get(main.client, { name: arguments[1] }).last = 0;
+            bridge.agents.get(main.client, { name: arguments[1] }).last = -1e9;
         """, self.tab, name)
 
     def take_over(self, tab):

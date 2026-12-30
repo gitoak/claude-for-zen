@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tools import INSTRUCTIONS, TOOLS  # noqa: E402
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 CALL_TIMEOUT = 180  # Longer than the time Zen waits for the user to answer a question.
 MAX_CALLS = 32  # Subagents share this server, and some of their calls only wait.
@@ -113,7 +113,7 @@ class Zen:
                         _, reply = self.waiting.pop(message.get("id"), (None, None))
                     if reply:
                         reply.set_result(message)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
         with self.lock:
             if self.conn is conn:
@@ -186,13 +186,14 @@ def cancel(request_id):
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stdin.reconfigure(encoding="utf-8")
+    # Pages can contain broken characters, such as half an emoji. These must not cost the whole answer.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     with ThreadPoolExecutor(max_workers=MAX_CALLS) as pool:
         for line in sys.stdin:
             try:
                 message = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(message, dict):
                 continue

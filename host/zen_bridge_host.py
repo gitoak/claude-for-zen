@@ -6,11 +6,13 @@ only the current user can reach and passes requests from MCP servers on to Zen.
 """
 import json
 import os
+import queue
 import socket
 import stat
 import struct
 import sys
 import threading
+import time
 from pathlib import Path
 
 MAX_TO_BROWSER = 1_000_000  # Gecko refuses larger messages from a native host.
@@ -58,16 +60,17 @@ class Host:
             sys.stdout.buffer.flush()
 
     @staticmethod
-    def to_client(client, message):
-        conn, lock = client
+    def write_client(conn, replies):
+        """Runs in a thread of its own, because a session that has been stopped with Ctrl+Z does not read."""
         try:
-            with lock:
+            while (message := replies.get()) is not None:
                 conn.sendall(json.dumps(message).encode() + b"\n")
         except OSError:
             pass
 
     def serve_client(self, conn):
-        client = (conn, threading.Lock())
+        client = queue.SimpleQueue()  # The replies for this client
+        threading.Thread(target=self.write_client, args=(conn, client), daemon=True).start()
         with self.lock:
             self.clients += 1
             number = self.clients  # Tells Zen which session a request comes from. Clients cannot choose it.
@@ -80,6 +83,7 @@ class Host:
         except OSError:
             pass
         finally:
+            client.put(None)
             with self.lock:
                 self.pending = {k: v for k, v in self.pending.items() if v[0] is not client}
             try:
@@ -91,7 +95,7 @@ class Host:
         try:
             request = json.loads(line)
             request_id, method = request["id"], request["method"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             return
         with self.lock:
             self.counter += 1
@@ -102,22 +106,22 @@ class Host:
                 "id": number, "method": method, "params": request.get("params") or {},
                 "client": client_number, "agent": request.get("agent") or {},
             })
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, RecursionError) as error:
             with self.lock:
                 self.pending.pop(number, None)
-            self.to_client(client, {"id": request_id, "error": str(error)})
+            client.put({"id": request_id, "error": str(error)})
 
     def accept_clients(self, server):
         while True:
             try:
                 conn, _ = server.accept()
-            except OSError:
-                return
-            _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if uid != os.getuid():
-                conn.close()
-                continue
-            threading.Thread(target=self.serve_client, args=(conn,), daemon=True).start()
+                _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != os.getuid():
+                    conn.close()
+                    continue
+                threading.Thread(target=self.serve_client, args=(conn,), daemon=True).start()
+            except (OSError, RuntimeError):
+                time.sleep(0.2)  # For example too many open files. Others may still be able to connect later.
 
     def read_browser(self):
         stdin = sys.stdin.buffer
@@ -131,7 +135,7 @@ class Host:
                 target = self.pending.pop(message.pop("id", None), None)
             if target:
                 client, request_id = target
-                self.to_client(client, {"id": request_id, **message})
+                client.put({"id": request_id, **message})
 
 
 def main():

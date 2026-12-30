@@ -1,0 +1,66 @@
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"  # Every Monday, to notice when an update of Zen breaks something
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TESTED_VERSION: 1.28b
+  TESTED_SHA256: 40c8bf8ca5027dec36fdaaacf455b773d1957685e8b5c620f2f5c3e15c596da4
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        zen: [tested, latest]
+        part:
+          - test_agents
+          - test_scripts test_package test_install test_addons
+          - test_pages test_connection test_zen
+          - test_guards test_secrets test_attacks
+          - test_chains test_odd
+    # A new Zen can break something at any time. That is worth knowing, but must not block a fix.
+    continue-on-error: ${{ matrix.zen == 'latest' && github.event_name != 'schedule' }}
+    name: ${{ matrix.part }} (Zen ${{ matrix.zen }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get Zen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZEN: ${{ matrix.zen }}
+        run: |
+          file=zen.linux-x86_64.tar.xz
+          if [ "$ZEN" = tested ]; then
+            gh release download "$TESTED_VERSION" --repo zen-browser/desktop --pattern "$file"
+            echo "$TESTED_SHA256  $file" | sha256sum --check
+          else
+            gh release download --repo zen-browser/desktop --pattern "$file"
+          fi
+          tar -xJf "$file" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/zen/zen" --version
+      - name: Run the tests
+        env:
+          JOBS: 2
+          RETRY: 1
+          PART: ${{ matrix.part }}
+        run: |
+          export ZEN_BINARY="$RUNNER_TEMP/zen/zen" XDG_RUNTIME_DIR="$RUNNER_TEMP/run" PATH="$RUNNER_TEMP/zen:$PATH"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          python3 -B tests/run.py $PART

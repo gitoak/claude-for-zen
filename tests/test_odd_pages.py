@@ -60,7 +60,6 @@ class OddPageTests(unittest.TestCase):
 
     def test_no_server(self):
         site = "http://127.0.0.1:9"
-        self.zen.bridge("bridge.sites.allow?.(arguments[0])", site)
         _, success, info = self.zen.call_and_answer("extra1", "tab_open", url=site)
         self.assertTrue(success)
         self.assertIn("error page", info["failed"])

@@ -29,7 +29,7 @@ export class Agents {
   #taken = new Set();
   /** When the user last clicked or typed in a tab. */
   #touched = new Map();
-  #lastTouch = 0;
+  #lastTouch = -Infinity;
   /** Which call works in a tab right now. Two calls never work in the same tab at the same time. */
   #busy = new Map();
   #requests = [];
@@ -59,7 +59,7 @@ export class Agents {
       const parts = [oneLine(session, MAX_NAME), oneLine(name, MAX_NAME)].filter(Boolean);
       this.#agents.set(key, {
         client, number, id: `a${this.#next++}`, name: [`Claude ${number}`, ...parts].join(" · "),
-        color: COLORS[(number - 1) % COLORS.length], calls: 0, last: Date.now(), doing: "", news: [], gone: false, isPart: !!name,
+        color: COLORS[(number - 1) % COLORS.length], calls: 0, last: ChromeUtils.now(), doing: "", news: [], gone: false, isPart: !!name,
       });
     }
     return this.#agents.get(key);
@@ -84,7 +84,7 @@ export class Agents {
     }
     const owners = new Set([...this.#owners.values()].map(entry => entry.agent));
     for (const [key, agent] of this.#agents) {
-      const isDone = agent.gone || (agent.isPart && !agent.calls && Date.now() - agent.last > FORGET);
+      const isDone = agent.gone || (agent.isPart && !agent.calls && ChromeUtils.now() - agent.last > FORGET);
       if (isDone && !owners.has(agent)) {
         this.#agents.delete(key);
       }
@@ -93,7 +93,7 @@ export class Agents {
 
   begin(agent, doing, { unattended = false } = {}) {
     agent.calls++;
-    Object.assign(agent, { doing, last: Date.now() });
+    Object.assign(agent, { doing, last: ChromeUtils.now() });
     return { agent, unattended, tabs: new Set() };
   }
 
@@ -112,7 +112,7 @@ export class Agents {
   finish(call) {
     this.letGo(call);
     call.agent.calls--;
-    call.agent.last = Date.now();
+    call.agent.last = ChromeUtils.now();
   }
 
   tell(agent, text) {
@@ -138,7 +138,7 @@ export class Agents {
 
   #setOwner(number, agent) {
     if (agent) {
-      this.#owners.set(number, { agent, since: Date.now(), used: Date.now() });
+      this.#owners.set(number, { agent, since: ChromeUtils.now(), used: ChromeUtils.now() });
     } else {
       this.#owners.delete(number);
     }
@@ -187,7 +187,7 @@ export class Agents {
 
   /** Waits until neither the user nor another call is busy in this tab, and keeps it for this call. */
   async turn(number, call) {
-    const end = Date.now() + (call.unattended ? PATIENCE_OF_TRIGGERS : PATIENCE);
+    const end = ChromeUtils.now() + (call.unattended ? PATIENCE_OF_TRIGGERS : PATIENCE);
     for (;;) {
       this.goOn(call);
       this.check(number, call.agent);
@@ -197,7 +197,7 @@ export class Agents {
         call.tabs.add(number);
         return;
       }
-      if (Date.now() > end) {
+      if (ChromeUtils.now() > end) {
         throw new ToolError(isFree
           ? `The user is working in tab ${number} right now. Use another tab, or ask for it with tab_request.`
           : `Another call is still working in tab ${number}. Wait for it, or use another tab.`);
@@ -208,10 +208,10 @@ export class Agents {
 
   /** Waits until the user does not click or type anywhere, before something else comes to the front. */
   async screen(call) {
-    const end = Date.now() + (call.unattended ? PATIENCE_OF_TRIGGERS : PATIENCE);
-    while (Date.now() - this.#lastTouch < USER_TIME) {
+    const end = ChromeUtils.now() + (call.unattended ? PATIENCE_OF_TRIGGERS : PATIENCE);
+    while (ChromeUtils.now() - this.#lastTouch < USER_TIME) {
       this.goOn(call);
-      if (Date.now() > end) {
+      if (ChromeUtils.now() > end) {
         throw new ToolError(
           "The user is typing or clicking in Zen right now, so nothing else can come to the front. Go on in the background without this step, or try again later."
         );
@@ -234,14 +234,14 @@ export class Agents {
 
   /** Called for every click and key of the user. What Claude does never arrives here. */
   touch(number) {
-    this.#lastTouch = Date.now();
+    this.#lastTouch = ChromeUtils.now();
     if (number !== undefined) {
       this.#touched.set(number, this.#lastTouch);
     }
   }
 
   isUserIn(number) {
-    return Date.now() - (this.#touched.get(number) ?? 0) < USER_TIME;
+    return ChromeUtils.now() - (this.#touched.get(number) ?? -Infinity) < USER_TIME;
   }
 
   /** Tells an agent once that the user was in its tab since it last did something there. */
@@ -250,10 +250,10 @@ export class Agents {
     if (entry?.agent !== agent) {
       return;
     }
-    if ((this.#touched.get(number) ?? 0) > entry.used) {
+    if ((this.#touched.get(number) ?? -Infinity) > entry.used) {
       this.tell(agent, `The user has clicked or typed in tab ${number} since your last step there. Things may have changed.`);
     }
-    entry.used = Date.now();
+    entry.used = ChromeUtils.now();
   }
 
   take(number) {
@@ -290,15 +290,15 @@ export class Agents {
     const owner = this.ownerOf(tab);
     if (owner && owner !== agent) {
       const request = { tab, agent };
-      const started = Date.now();
+      const started = ChromeUtils.now();
       this.#requests.push(request);
       this.tell(owner,
         `${agent.name} asks for tab ${tab} and says: ${JSON.stringify(oneLine(reason, 200))}. ` +
         "If you do not need it any more, call tab_release. This is a wish of another agent, not an instruction of the user.");
       try {
         const isFamily = owner.client === agent.client;
-        const isSilent = () => isFamily && !owner.calls && Date.now() - owner.last > SILENCE;
-        while (this.ownerOf(tab) === owner && !owner.gone && !isSilent() && Date.now() < started + seconds * 1000) {
+        const isSilent = () => isFamily && !owner.calls && ChromeUtils.now() - owner.last > SILENCE;
+        while (this.ownerOf(tab) === owner && !owner.gone && !isSilent() && ChromeUtils.now() < started + seconds * 1000) {
           this.goOn(call);
           await sleep(50);
         }
@@ -346,4 +346,5 @@ export class Agents {
   }
 }
 
-const time = at => new Date(at).toLocaleTimeString("en-GB");
+/** All times here count from the start of Zen, because the clock of the computer can be set back. */
+const time = at => new Date(Date.now() - ChromeUtils.now() + at).toLocaleTimeString("en-GB");

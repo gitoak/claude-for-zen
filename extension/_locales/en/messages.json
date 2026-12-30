@@ -28,6 +28,8 @@
   "confirmClick": { "message": "“$1” on $2\n\nThis could spend money, delete something or give access." },
   "confirmClickYes": { "message": "Press it" },
   "confirmClickNo": { "message": "Don't press" },
+  "confirmSend": { "message": "“$1” on $2\n\nThis could send or publish something in your name." },
+  "confirmSendAlways": { "message": "Don't ask on this site until Zen closes" },
   "triggers": { "message": "Triggers" },
   "triggersHelp": { "message": "Claude prepared these. They run on their own." },
   "triggerRuns": { "message": "Runs so far: $1" },
@@ -50,5 +52,16 @@
   "giveBack": { "message": "Give back" },
   "giveBackEntry": { "message": "Give back $1" },
   "takenByYou": { "message": "Taken over by you" },
-  "scriptsToo": { "message": "$1, also JavaScript", "description": "$1 is the decision for the site" }
+  "scriptsToo": { "message": "$1, also JavaScript", "description": "$1 is the decision for the site" },
+  "sendsToo": { "message": "$1, also sending" },
+  "addons": { "message": "Blocked extensions" },
+  "addonsHelp": { "message": "They have no signature from Mozilla. Zen would normally refuse them too." },
+  "addonBlocked": { "message": "Zen Bridge has blocked the extension “$1”, because it has no signature from Mozilla." },
+  "trust": { "message": "Allow…" },
+  "trustEntry": { "message": "Allow $1" },
+  "addonTitle": { "message": "Allow this extension?" },
+  "addonText": { "message": "“$1” ($2)\n\nNobody has checked it. It could read everything in Zen, also your passwords. Only allow it if you know where it comes from. If it was not installed yet, install it again after this." },
+  "addonYes": { "message": "Allow it" },
+  "addonNo": { "message": "Keep it blocked" },
+  "zenChanged": { "message": "Zen has been updated, and some parts of Zen Bridge do not fit any more: $1. Look for a new version of Zen Bridge." }
 }

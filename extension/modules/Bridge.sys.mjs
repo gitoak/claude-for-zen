@@ -1,7 +1,9 @@
 /** Takes requests from the native host and runs actions of a fixed list, one at a time or as a chain. */
 import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
+import { AddonGuard } from "./AddonGuard.sys.mjs";
 import { Agents } from "./Agents.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
+import { isNewZen, missingParts } from "./Health.sys.mjs";
 import { Pages, parseUrl } from "./Pages.sys.mjs";
 import { Sites } from "./Sites.sys.mjs";
 import { Tabs } from "./Tabs.sys.mjs";
@@ -73,7 +75,7 @@ export class Bridge {
     run_js: (params, ctx) => this.pages.runScript(params, ctx),
     tab_open: (params, ctx) => this.pages.open(params, ctx, this.zen),
     tab_close: (params, ctx) => this.zen.tabClose(params, ctx),
-    tab_select: params => this.pages.select(params),
+    tab_select: (params, ctx) => this.pages.select(params, ctx),
     navigate: (params, ctx) => this.pages.navigate(params, ctx),
     read_page: (params, ctx) => this.pages.read(params, ctx),
     page_text: (params, ctx) => this.pages.readText(params, ctx),
@@ -103,8 +105,10 @@ export class Bridge {
     notify: params => this.#notify(params),
   };
 
-  constructor(host, text) {
+  constructor(host, { id, version }, text) {
     this.text = text;
+    this.version = version;
+    this.addons = new AddonGuard(id, name => this.#notify({ text: text("addonBlocked", oneLine(name)) }));
     this.tabs = new Tabs();
     this.sites = new Sites(text);
     this.scripts = new Sites(text, { pref: "extensions.zenBridge.scriptSites", messages: "script" });
@@ -112,7 +116,8 @@ export class Bridge {
       isWatched: number => this.triggers.active.some(trigger => trigger.tab === number),
       onChange: (number, agent) => this.pages.mark(number, agent),
     });
-    const parts = { tabs: this.tabs, sites: this.sites, scripts: this.scripts, agents: this.agents, text };
+    this.sends = new Sites(text, { pref: "extensions.zenBridge.sendSites" });
+    const parts = { tabs: this.tabs, sites: this.sites, scripts: this.scripts, sends: this.sends, agents: this.agents, text };
     this.zen = new Zen(parts);
     this.pages = new Pages({ host, ...parts });
     this.triggers = new Triggers({
@@ -121,9 +126,34 @@ export class Bridge {
       runSteps: (params, ctx) => this.#runSteps(params, ctx),
       isPaused: () => this.#paused,
     });
+    if (isNewZen()) {
+      this.#checkZen().then(missing => {
+        if (missing.length) {
+          this.#notify({ text: text("zenChanged", missing.join(", ")) });
+        }
+      }).catch(console.error);
+    }
+  }
+
+  /** What this version of Zen does not have. Known since the last check. */
+  static missing = [];
+
+  async #checkZen() {
+    Bridge.missing = await missingParts(await this.tabs.mainWindow());
+    return Bridge.missing;
+  }
+
+  /** For install.py --check. This says nothing about pages or tabs. */
+  async #status() {
+    const { version, platformVersion } = Services.appinfo;
+    return {
+      extension: this.version, zen: version, gecko: platformVersion, paused: this.#paused, missing: await this.#checkZen(),
+      agents: this.agents.list(() => null).agents.length,
+    };
   }
 
   stop() {
+    this.addons.stop();
     this.triggers.stop();
     this.pages.stop();
   }
@@ -131,14 +161,31 @@ export class Bridge {
   get state() {
     const { agents, taken } = this.agents.list(number => this.#describe(number));
     return {
-      paused: this.#paused, sites: this.sites.list(), scripts: this.scripts.list(), triggers: this.triggers.summary(),
-      agents, taken,
+      paused: this.#paused, sites: this.sites.list(), scripts: this.scripts.list(), sends: this.sends.list(), triggers: this.triggers.summary(),
+      agents, taken, blocked: this.addons.list(),
     };
+  }
+
+  /** Only the menu of Zen Bridge calls this, never Claude. */
+  async allowAddon(id) {
+    const name = this.addons.nameOf(id);
+    const win = await this.tabs.mainWindow();
+    const options = { ask: true, title: "addonTitle", yes: "addonYes", no: "addonNo" };
+    try {
+      await this.sites.confirm(win, `addon ${id}`, this.text("addonText", oneLine(name ?? id), id), options);
+    } catch (error) {
+      if (error instanceof ToolError) {
+        return;
+      }
+      throw error;
+    }
+    await this.addons.allow(id);
   }
 
   forgetSite(origin) {
     this.sites.forget(origin);
     this.scripts.forget(origin);
+    this.sends.forget(origin);
   }
 
   #describe(number) {
@@ -158,6 +205,9 @@ export class Bridge {
   async call(method, params, { client, agent: names } = {}) {
     if (client === undefined) {
       return { error: "The helper program is older than the Zen Bridge extension. Ask the user to run install.py again and to restart Zen." };
+    }
+    if (method === "status") {
+      return this.#status().then(result => ({ result }), error => ({ error: explain(error) }));
     }
     const id = `${client}/${names?.call}`;
     if (method === "cancel") {
@@ -182,16 +232,21 @@ export class Bridge {
     }
   }
 
+  /** Only text counts as a name. A list with one name would pass for it here, but not in the rules for that action. */
+  #isAction(name) {
+    return typeof name === "string" && Object.hasOwn(this.#actions, name);
+  }
+
   async #perform(method, params, ctx) {
-    if (!Object.hasOwn(this.#actions, method)) {
+    if (!this.#isAction(method)) {
       throw new ToolError(
-        `Zen does not know the action ${method}. The Zen Bridge extension may be older than the plugin. Ask the user to update it.`
+        `Zen does not know the action ${String(method).slice(0, 100)}. The Zen Bridge extension may be older than the plugin. Ask the user to update it.`
       );
     }
     if (this.#paused) {
       throw new ToolError("The user has paused access to Zen. They can resume it with the Zen Bridge button in Zen.");
     }
-    checkParams(params);
+    checkParams(method, params);
     if (TAB_ACTIONS.has(method) && params.tab === undefined && params.trigger === undefined) {
       throw new ToolError("Give the tab.");
     }
@@ -212,7 +267,7 @@ export class Bridge {
   /** Makes sure that the tabs of an action belong to its agent, and that nobody else works in them meanwhile. */
   async #inTabs(method, params, ctx, action) {
     const { agents } = this;
-    if (method === "tab_request" || params.trigger !== undefined) {
+    if (method === "tab_request" || (method === "wait_for" && params.trigger !== undefined)) {
       return action();
     }
     if (method === "tab_close") {
@@ -265,6 +320,9 @@ export class Bridge {
       throw new ToolError("Give either steps or chains.");
     }
     const lists = chains ?? [steps];
+    if (!lists.length) {
+      throw new ToolError("Give at least one chain.");
+    }
     lists.forEach(list => this.#checkSteps(list, ctx));
     if (lists.flat().length > MAX_STEPS) {
       throw new ToolError(`A call can have ${MAX_STEPS} steps.`);
@@ -287,7 +345,7 @@ export class Bridge {
       throw new ToolError("A chain needs at least one step.");
     }
     for (const step of steps) {
-      if (typeof step !== "object" || !step || !Object.hasOwn(this.#actions, step.do) || step.do === "run_steps") {
+      if (typeof step !== "object" || !step || !this.#isAction(step.do) || step.do === "run_steps") {
         throw new ToolError(`This cannot be a step: ${JSON.stringify(step)?.slice(0, 200)}`);
       }
       if (ctx.unattended && NOT_IN_TRIGGERS.has(step.do)) {
@@ -364,12 +422,8 @@ export class Bridge {
 
   async #createTrigger(params, ctx) {
     this.#checkSteps(params.steps, Triggers.context);
-    const { url, text, gone, changed } = params.when;
-    checkParams({ ...params.when });
-    if (Object.keys(params.when).length !== [url, text, gone, changed].filter(entry => entry !== undefined).length) {
-      throw new ToolError("when can only hold text, gone, url and changed.");
-    }
-    params.steps.forEach(({ do: _, ...given }) => checkParams(fill(given, null)));
+    checkParams("when", params.when);
+    params.steps.forEach(({ do: name, ...given }) => checkParams(name, fill(given, null)));
     // Ask for all sites now, while the user is there.
     const win = await this.tabs.mainWindow();
     for (const step of params.steps) {
@@ -469,7 +523,8 @@ function explain(error) {
     return error.message;
   }
   console.error(error);
+  const missing = Bridge.missing.length ? ` It does not have: ${Bridge.missing.join(", ")}.` : "";
   const version = `Zen ${Services.appinfo.version}, Gecko ${Services.appinfo.platformVersion}`;
   return `Something inside Zen did not work as expected (${error.message ?? error}). ` +
-    `The Zen Bridge extension may not fit this version (${version}). Tell the user.`;
+    `The Zen Bridge extension may not fit this version (${version}).${missing} Tell the user.`;
 }

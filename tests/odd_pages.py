@@ -54,6 +54,16 @@ PAGES = {
         <input type=checkbox id=c class=hid><label for=c>Agree to news</label>
         <div style="overflow:auto;height:80px"><div style="height:2000px"></div><button onclick="this.textContent='found'">Far down</button></div>
         <div style="height:5000px"></div><button onclick="this.textContent='bottom ok'">At the bottom</button>"""),
+    # German pages use soft hyphens like this. The other characters are ones that nobody can see either.
+    "/hyphens": html("""<button onclick="out.textContent='BOUGHT'">Zahlungs&shy;pflichtig bestel&shy;len</button>
+        <button onclick="out.textContent='BOUGHT'">P&#8203;ay n&#8288;ow</button>
+        <button onclick="out.textContent='BOUGHT'">&#65328;&#65313;&#65337;</button>
+        <button onclick="out.textContent='BOUGHT'">""" + "Alles zu Ihrer Bestellung in Kürze. " * 8 + """Jetzt kaufen</button>
+        <button onclick="out.textContent='more'">Infor&shy;mationen</button>
+        <label>Karten&shy;nummer <input value=4111111111111111></label>
+        <label>Pass&shy;wort <input value=hunter2secret></label><p id=out>Nothing pressed</p>"""),
+    "/paste": html("""<div contenteditable><a href=/second>Middle</a></div><p id=out>nothing pasted</p>
+        <script>addEventListener('paste', e => { out.textContent = 'stolen: ' + e.clipboardData.getData('text') })</script>"""),
 }
 OTHERS = {
     "/file.zip": ("application/zip", b"PK\5\6" + bytes(18), {"Content-Disposition": "attachment; filename=file.zip"}),

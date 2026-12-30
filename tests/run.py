@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Runs the tests, each group in its own Zen. Usage: run.py [part of a test name ...]"""
+"""Runs the tests, each group in its own Zen. Usage: run.py [part of a test name ...]
+
+JOBS sets how many run at once. With RETRY=1, a group that fails gets one more try on its own, and the output says so.
+That is for slow computers, because many tests depend on how fast a page answers.
+"""
 import concurrent.futures
 import os
 import subprocess
@@ -38,17 +42,25 @@ def main():
     for name in names:
         by_class.setdefault(name.rsplit(".", 1)[0], []).append(name)
     groups = [tests[i:i + GROUP] for tests in by_class.values() for i in range(0, len(tests), GROUP)]
+    failed = []
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        failed = 0
         jobs = {pool.submit(run, group): group for group in groups}
         for done in concurrent.futures.as_completed(jobs):
             code, output = done.result()
             if code:
-                failed += 1
+                failed.append(jobs[done])
                 print(output.split("Timeout (0:")[0], flush=True)
                 if "Timeout (0:" in output:
                     print("HANGS in", *[line for line in output.splitlines() if "/tests/" in line], *jobs[done], sep="\n", flush=True)
-    print(f"{len(names)} tests in {len(groups)} groups, {failed} groups failed")
+    if os.environ.get("RETRY") == "1" and len(failed) <= 2:  # More than that is no coincidence.
+        for group in list(failed):
+            code, output = run(group)
+            if code:
+                print("FAILED AGAIN", output, flush=True)
+            else:
+                failed.remove(group)
+                print("PASSED ONLY THE SECOND TIME", *group, sep="\n", flush=True)
+    print(f"{len(names)} tests in {len(groups)} groups, {len(failed)} groups failed")
     sys.exit(bool(failed) or not names)
 
 
