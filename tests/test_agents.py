@@ -2,6 +2,7 @@
 import json
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from base import PageCase
 from harness import SITE_PREF, at_once, wait_for
@@ -182,6 +183,37 @@ class OwnershipTests(AgentCase):
         for name in ("Shop search", "Mail"):
             self.subagent_ends(name)
 
+    def test_one_after_the_other_to_the_front(self):
+        """If another tab comes to the front while Glance opens, Zen gets stuck."""
+        others = [self.other.ok("tab_open", url=f"{self.site}/other.html")["id"] for _ in range(2)]
+        self.zen.ok("tab_select", tab=self.tab)
+        self.zen.chrome("""
+            const { openGlance } = Object.getPrototypeOf(gZenGlanceManager);
+            window.testOpening = 0;
+            gZenGlanceManager.openGlance = async function (data) {
+              window.testOpening = 1;
+              const tab = await openGlance.call(this, data);
+              await new Promise(resolve => setTimeout(resolve, 600));
+              window.testOpening = 2;
+              return tab;
+            };
+        """)
+        self.addCleanup(self.zen.chrome, "delete gZenGlanceManager.openGlance")
+        closed = self.zen.ok("tab_open", url=f"{self.site}/other.html")["id"]
+        with ThreadPoolExecutor() as pool:
+            glance = pool.submit(self.zen.ok, "glance", action="open", url=f"{self.site}/form.html")
+            wait_for(lambda: self.zen.chrome("return window.testOpening") == 1, 5, "Glance to open")
+            late = pool.submit(self.zen.error, "tab_select", tab=closed)
+            time.sleep(0.2)
+            self.zen.bridge("gBrowser.removeTab(bridge.tabs.find(arguments[0]))", closed)  # The user does that.
+            for tool, params in (("tab_select", {"tab": others[0]}), ("tab_close", {"tabs": others[1:]})):
+                self.other.ok(tool, **params)
+                self.assertEqual(self.zen.chrome("return window.testOpening"), 2, tool)
+            self.assertTrue(glance.result()["glance"])
+            self.assertIn("no tab", late.result())
+        self.zen.ok("tab_close", tabs=[glance.result()["id"]])
+        self.other.ok("tab_close", tabs=others[:1])
+
     def test_opened_tabs_belong_to_the_opener(self):
         opened = self.zen.ok("click", tab=self.tab, find="New tab")["opened_tabs"][0]["id"]
         self.assertIn("belongs to another agent", self.other.error("page_text", tab=opened))
@@ -212,6 +244,63 @@ class OwnershipTests(AgentCase):
         self.other.ok("tab_release")
         _, success, content = self.zen.call_and_answer("accept", "workspace_delete", workspace=space)
         self.assertTrue(success, content)
+
+    def test_folders_with_tabs_of_others(self):
+        """Whoever moves or removes a folder does that with all that is in it."""
+        tab = self.open(self.other)
+        folder = self.zen.ok("folder_create", name="Shared")["folder"]["id"]
+        self.zen.ok("folder_create", name="Outer")
+        self.zen.ok("workspace_create", name="Far", select=False)
+        self.other.ok("tabs_move", tabs=[tab], folder=folder)
+        place = "const tab = bridge.tabs.find(arguments[0]); return [tab.group.id, tab.group.group?.label, tab.getAttribute('zen-workspace-id')]"
+        before = self.zen.bridge(place, tab)
+        for reason in ("belongs to another agent", "taken over"):
+            for tool, params in (("folder_edit", {"workspace": "Far"}), ("folder_edit", {"parent": "Outer"}), ("folder_edit", {"parent": "none"}),
+                                 ("folder_delete", {}), ("folder_delete", {"close_tabs": True})):
+                with self.subTest(tool, reason=reason, **params):
+                    self.assertIn(reason, self.zen.error(tool, folder=folder, **params))
+                    self.assertEqual(self.zen.bridge(place, tab), before)
+            self.take_over(tab)
+        self.zen.ok("folder_edit", folder=folder, name="Still shared", collapsed=False)
+        self.give_back(tab)
+        self.zen.ok("folder_edit", folder=folder, parent="Outer")
+        self.assertEqual(self.zen.bridge(place, tab)[1], "Outer")
+
+    def test_split_view_with_a_tab_of_another(self):
+        second = self.open(self.zen)
+        self.zen.ok("split_view", tabs=[self.tab, second])
+        self.zen.ok("tab_release", tabs=[second])
+        self.other.ok("page_text", tab=second)
+        for tool, params in (("split_view", {"layout": "none"}), ("tabs_move", {"pinned": True}), ("folder_create", {"name": "New"})):
+            self.assertIn(f"Tab {second} belongs to another agent", self.zen.error(tool, tabs=[self.tab], **params))
+        self.assertNotIn("New", str(self.zen.ok("tabs_list")))
+        self.other.ok("tab_release", tabs=[second])
+        self.zen.ok("split_view", tabs=[self.tab], layout="none")
+        self.zen.ok("tab_close", tabs=[second])
+
+    def test_glance_and_tabs_of_others(self):
+        """Zen keeps the page in Glance and the one behind it together."""
+        theirs, form = self.open(self.other), f"{self.site}/form.html"
+        self.other.ok("tab_select", tab=theirs)
+        self.assertIn("belongs to another agent", self.zen.error("glance", action="open", url=form))
+        self.take_over(theirs)
+        self.assertIn("taken over", self.zen.error("glance", action="open", url=form))
+        self.give_back(theirs)
+        glance = self.zen.ok("glance", action="open", url=form)["id"]
+        for tool, params in (("tabs_move", {"pinned": True}), ("folder_create", {"name": "New"}), ("tab_close", {})):
+            self.assertIn(f"Tab {glance} belongs to another agent", self.other.error(tool, tabs=[theirs], **params))
+        self.zen.ok("glance", action="close")
+        self.other.ok("tab_close", tabs=[theirs])
+
+    def test_tab_changes_hands_while_a_call_waits(self):
+        other = self.open(self.zen, "other.html")
+        self.zen.ok("tab_select", tab=self.tab)
+        self.zen.user_clicks(self.tab, "body")
+        self.zen.bridge("setTimeout(tab => bridge.agents.take(tab), 1000, arguments[0])", other)
+        self.assertIn("taken over", self.zen.error("tab_select", tab=other))
+        self.assertEqual(self.zen.bridge("return bridge.tabs.numberOf(gBrowser.selectedTab)"), self.tab)
+        self.give_back(other)
+        self.zen.ok("tab_close", tabs=[other])
 
     def test_home_workspace_stays(self):
         first = self.other.ok("workspace_create", name="Other work")["workspace"]["id"]
@@ -263,6 +352,19 @@ class RequestTests(AgentCase):
         self.zen.answer_next("accept")
         self.assertTrue(self.other.ok("tab_request", tab=self.tab, reason="x", seconds=1)["granted"])
         self.assertIn("now belongs to Claude 2", self.zen.error("page_text", tab=self.tab))
+
+    def test_late_yes_counts_only_against_the_same_owner(self):
+        ask = {"tab": self.tab, "reason": "x", "seconds": 1}
+        self.assertIn("no answer yet", self.zen.error_and_late_yes("tab_request", agent=self.other, **ask))
+        self.zen.ok("tab_release", tabs=[self.tab])
+        third = self.zen.another_agent()
+        try:
+            third.ok("page_text", tab=self.tab)
+            self.zen.answer_next("cancel")
+            self.assertIn("refused", self.other.error("tab_request", **ask))
+            self.assertIn("Claude 3", self.zen.chrome("return testAnswered"))
+        finally:
+            third.close()
 
     def test_session_gets_the_tab_of_its_finished_subagent(self):
         tab = self.zen.ok("tab_open", url=f"{self.site}/{self.page}", agent="Finished")["id"]

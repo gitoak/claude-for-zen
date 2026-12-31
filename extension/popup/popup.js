@@ -57,13 +57,17 @@ async function render() {
   $("help").hidden = connection.connected;
   $("help").textContent = text("stateDisconnectedHelp");
   $("allow").checked = !state.paused;
-  $("empty").hidden = state.sites.length > 0;
+  // A frame can have a permission of its own, although the user was never asked about its site.
+  const origins = [...new Set([...state.sites, ...state.scripts, ...state.sends, ...state.deletes].map(({ origin }) => origin))];
+  $("empty").hidden = origins.length > 0;
   $("sites").replaceChildren(
-    ...state.sites.map(({ origin, decision }) => {
+    ...origins.map(origin => {
       const has = list => list.some(entry => entry.origin === origin && entry.decision !== "deny");
-      let detail = text(DECISIONS[decision]);
+      const site = state.sites.find(entry => entry.origin === origin);
+      let detail = text(site ? DECISIONS[site.decision] : "decisionFrame");
       detail = has(state.scripts) ? text("scriptsToo", detail) : detail;
       detail = has(state.sends) ? text("sendsToo", detail) : detail;
+      detail = has(state.deletes) ? text("deletesToo", detail) : detail;
       return row(origin, detail, () => browser.zenBridge.forgetSite(origin));
     })
   );

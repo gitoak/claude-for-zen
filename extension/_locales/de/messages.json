@@ -28,8 +28,12 @@
   "confirmClick": { "message": "„$1“ auf $2\n\nDas könnte Geld ausgeben, etwas löschen oder Zugriff geben." },
   "confirmClickYes": { "message": "Drücken" },
   "confirmClickNo": { "message": "Nicht drücken" },
+  "confirmSendTitle": { "message": "Darf Claude das senden?" },
+  "confirmSendYes": { "message": "Senden" },
+  "confirmSendNo": { "message": "Nicht senden" },
   "confirmSend": { "message": "„$1“ auf $2\n\nDas könnte etwas in deinem Namen senden oder veröffentlichen." },
-  "confirmSendAlways": { "message": "Hier nicht mehr fragen, bis Zen schließt" },
+  "confirmSendAlways": { "message": "Senden hier erlauben, bis Zen schließt" },
+  "confirmDeleteAlways": { "message": "Löschen hier erlauben, bis Zen schließt" },
   "triggers": { "message": "Trigger" },
   "triggersHelp": { "message": "Claude hat sie vorbereitet. Sie laufen von selbst." },
   "triggerRuns": { "message": "Bisher ausgelöst: $1" },
@@ -54,6 +58,7 @@
   "takenByYou": { "message": "Von dir übernommen" },
   "scriptsToo": { "message": "$1, auch JavaScript", "description": "$1 is the decision for the site" },
   "sendsToo": { "message": "$1, auch Senden" },
+  "deletesToo": { "message": "$1, auch Löschen" },
   "addons": { "message": "Blockierte Erweiterungen" },
   "addonsHelp": { "message": "Ihnen fehlt die Signatur von Mozilla. Zen würde sie sonst auch ablehnen." },
   "addonBlocked": { "message": "Zen Bridge hat die Erweiterung „$1“ blockiert, weil ihr die Signatur von Mozilla fehlt." },
@@ -63,5 +68,6 @@
   "addonText": { "message": "„$1“ ($2)\n\nNiemand hat sie geprüft. Sie könnte alles in Zen lesen, auch deine Passwörter. Erlaube sie nur, wenn du weißt, woher sie kommt. War sie noch nicht installiert, installiere sie danach noch einmal." },
   "addonYes": { "message": "Erlauben" },
   "addonNo": { "message": "Weiter blockieren" },
-  "zenChanged": { "message": "Zen wurde aktualisiert, und ein Teil von Zen Bridge passt nicht mehr: $1. Sieh nach einer neuen Version von Zen Bridge." }
+  "zenChanged": { "message": "Zen wurde aktualisiert, und ein Teil von Zen Bridge passt nicht mehr: $1. Sieh nach einer neuen Version von Zen Bridge." },
+  "decisionFrame": { "message": "Nur als Teil anderer Seiten" }
 }

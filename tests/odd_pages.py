@@ -34,7 +34,11 @@ PAGES = {
         <a href="mailto:someone@example.com">Mail</a><a href="javascript:void(document.title='js ran')">Script link</a>
         <a href="data:text/html,<h1>Data page</h1>">Data link</a>
         <button onclick="location='/slow'">To slow</button><button onclick="while(true);">Freeze</button>
-        <button onclick="this.remove()">Vanish</button>"""),
+        <button onclick="this.remove()">Vanish</button><a href=/parts target=_blank>In parts</a>
+        <button onclick="const w=window.open('/never');setTimeout(()=>w.close(),150)">Open and close</button>
+        <button onclick="const w=window.open('');setTimeout(()=>w.location='/second',400)">Address later</button>
+        <button onclick="window.open('')">Empty tab</button>
+        <button onclick="window.open('/churn')">Restless tab</button>"""),
     "/alert": html("<h1>Before</h1><script>alert('hello')</script><h1>After</h1>"),
     "/leave": html("""<input aria-label=Draft><script>addEventListener('beforeunload', e => e.preventDefault())</script>"""),
     "/big": html("<h1>Big page</h1>" + "".join(f"<p>Row {i} <button>Act {i}</button></p>" for i in range(30000))),
@@ -53,7 +57,8 @@ PAGES = {
     "/custom": html("""<style>.hid{position:absolute;opacity:0;width:0;height:0}</style>
         <input type=checkbox id=c class=hid><label for=c>Agree to news</label>
         <div style="overflow:auto;height:80px"><div style="height:2000px"></div><button onclick="this.textContent='found'">Far down</button></div>
-        <div style="height:5000px"></div><button onclick="this.textContent='bottom ok'">At the bottom</button>"""),
+        <div style="height:5000px"></div><button onclick="this.textContent='bottom ok'">At the bottom</button>
+        <a style="cursor:pointer" onclick="this.textContent='old link ok'">Without address</a>"""),
     # German pages use soft hyphens like this. The other characters are ones that nobody can see either.
     "/hyphens": html("""<button onclick="out.textContent='BOUGHT'">Zahlungs&shy;pflichtig bestel&shy;len</button>
         <button onclick="out.textContent='BOUGHT'">P&#8203;ay n&#8288;ow</button>
@@ -62,6 +67,8 @@ PAGES = {
         <button onclick="out.textContent='more'">Infor&shy;mationen</button>
         <label>Karten&shy;nummer <input value=4111111111111111></label>
         <label>Pass&shy;wort <input value=hunter2secret></label><p id=out>Nothing pressed</p>"""),
+    "/svg-link": html("""<svg width=200 height=60><a href="/second"><text y=20>Drawn link</text></a>
+        <select>No list</select><input value=nothing><button>No button</button><a><text y=40>No link</text></a></svg>"""),
     "/paste": html("""<div contenteditable><a href=/second>Middle</a></div><p id=out>nothing pasted</p>
         <script>addEventListener('paste', e => { out.textContent = 'stolen: ' + e.clipboardData.getData('text') })</script>"""),
 }
@@ -72,6 +79,13 @@ OTHERS = {
     "/data.json": ("application/json", b'{"name": "Jane", "list": [1, 2]}', {}),
     "/pic.svg": ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><text y="20">Vector</text></svg>', {}),
     "/feed.xml": ("application/xml", b"<feed><entry>First entry</entry></feed>", {}),
+    "/strict": ("application/xhtml+xml", b"""<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Strict</title></head><body>
+        <h1>Strict page</h1><p>one<br/>two</p><p id="out">Nothing pressed</p>
+        <label for="n">Name</label><input id="n"/><input type="password" aria-label="Word" value="hunter2secret"/>
+        <select aria-label="Pick"><option>One</option><option>Two</option></select><input type="checkbox" aria-label="Box"/>
+        <button onclick="document.getElementById('out').textContent = 'pressed by ' + document.getElementById('n').value">Go</button>
+        <button onclick="document.getElementById('out').textContent = 'deleted'">Delete account</button><a href="/second">Go on</a>
+        <script>window.x = 1;</script></body></html>""", {}),
     "/pixel.gif": ("image/gif", b"GIF89a\1\0\1\0\0\0\0,\0\0\0\0\1\0\1\0\0\2\0;", {}),
 }
 
@@ -87,6 +101,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/slow":
             time.sleep(3)
             return self.answer(200, "text/html", html("<h1>Slow page</h1>").encode())
+        if path in ("/parts", "/stream"):
+            return self.trickle(path)
         if path == "/endless":  # The page can be used while a picture never arrives.
             return self.answer(200, "text/html", html("<h1>Endless page</h1><img src=/never>").encode())
         if path == "/never":
@@ -104,6 +120,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/empty":
             return self.answer(204, "text/html", b"")
         return self.answer(404, "text/html", html("<h1>Not found</h1>").encode())
+
+    def trickle(self, path):
+        """The rest of the page comes later, or there is always more to come."""
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(html("", "In parts").encode())
+            self.wfile.flush()
+            time.sleep(0.7)
+            self.wfile.write(b"<h1>The rest</h1><button onclick=\"document.title='pressed'\">Press me</button>")
+            for i in range(200 if path == "/stream" else 0):
+                self.wfile.write(b"<p>Line %d</p>" % i)
+                self.wfile.flush()
+                time.sleep(0.2)
+        except OSError:
+            pass  # The tab was closed.
 
     def answer(self, status, kind, data, headers=None):
         try:

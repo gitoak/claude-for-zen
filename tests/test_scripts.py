@@ -174,10 +174,56 @@ class ScriptGuardTests(ScriptCase):
         self.assertTrue(success)
         self.assertIn("PRESSED buy", self.zen.ok("page_text", tab=self.tab))
 
+    def test_what_the_user_agrees_to_works_after_a_script(self):
+        """A form is only sent after the click, and Zen cannot tell that from a form that a script sends."""
+        later = "document.getElementById('buy').onclick = () => setTimeout(() => pay.requestSubmit(), 500)"
+        choice = """document.body.insertAdjacentHTML('beforeend',
+            '<select aria-label="Order" onchange="pay.requestSubmit()"><option>Look around</option><option>Buy it</option></select>')"""
+        for script, tool, arguments in (
+            ("1", "click", {"find": 'button "Pay now"'}),
+            ("1", "type", {"find": "Amount", "text": "5", "submit": True}),
+            (later, "click", {"find": 'button "Buy now"'}),
+            ("pay.querySelector('button').innerHTML = 'Pay <big>now, buy it all</big>'", "click", {"find": "Pay now, buy it all"}),
+            (choice, "form_input", {"find": "Order", "value": "Buy it"}),
+        ):
+            with self.subTest(tool=tool, **arguments):
+                self.zen.ok("navigate", tab=self.tab, to="reload")
+                self.run_js(script)
+                _, success, content = self.zen.call_and_answer("accept", tool, tab=self.tab, **arguments)
+                self.assertTrue(success, content)
+                self.assertNotIn("held_back", content)
+                wait_for(lambda: "PRESSED pay" in self.zen.ok("page_text", tab=self.tab), 3, "the form that the user agreed to")
+
+    def test_a_yes_to_something_else_is_none_to_paying(self):
+        self.zen.bridge("bridge.steps.send.forget(arguments[0])", self.site)
+        self.addCleanup(self.zen.bridge, "bridge.steps.send.allow(arguments[0])", self.site)
+        for name in ("Send", "Delete", "Delete project"):
+            with self.subTest(name):
+                self.run_js(f"""document.body.insertAdjacentHTML('beforeend', '<button>{name}</button>');
+                    document.body.lastChild.onclick = () => document.getElementById('buy').click()""")
+                _, success, content = self.zen.call_and_answer("accept", "click", tab=self.tab, find=f'button "{name}"')
+                self.assertTrue(success, content)
+                self.assertIn("Buy now", content["held_back"])
+                self.assertIn("Nothing pressed", self.zen.ok("page_text", tab=self.tab))
+
+    def test_a_yes_is_not_for_many_times(self):
+        self.run_js("""document.getElementById('buy').addEventListener('click', () => document.getElementById('add').click());
+            setInterval(() => document.getElementById('buy').click(), 20)""")
+        _, success, content = self.zen.call_and_answer("accept", "click", tab=self.tab, find="Buy now")
+        self.assertTrue(success, content)
+        time.sleep(1)
+        self.assertRegex(self.zen.ok("page_text", tab=self.tab), r"Count [123]\b")  # A page may do it again in answer, but not for ever.
+
+    def test_a_yes_is_none_to_a_script(self):
+        _, success, content = self.zen.call_and_answer("accept", "click", tab=self.tab, find="Buy now")
+        self.assertTrue(success, content)
+        self.assertIn("Not pressed", self.run_js("out.textContent = 'Nothing pressed'; document.getElementById('buy').click()"))
+        self.assertIn("Nothing pressed", self.zen.ok("page_text", tab=self.tab))
+
     def test_what_a_script_leaves_behind_is_guarded_too(self):
         self.run_js("setInterval(() => document.getElementById('buy').click(), 20); "
                     "document.getElementById('add').addEventListener('click', () => pay.requestSubmit())")
-        self.zen.ok("click", tab=self.tab, find="Add one")
+        self.assertIn("Pay now", self.zen.ok("click", tab=self.tab, find="Add one")["held_back"])
         time.sleep(0.3)
         self.assertGreater(self.notice(), 1000)  # The user sees why nothing happens.
         self.assertIn("Nothing pressed", self.zen.ok("page_text", tab=self.tab))

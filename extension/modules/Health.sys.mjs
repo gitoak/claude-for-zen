@@ -2,16 +2,22 @@
 const VERSION_PREF = "extensions.zenBridge.zenVersion";
 
 const PARTS = {
+  pages: { document: ["getConnectedShadowRoots"] },
   "tabs and workspaces": {
     gZenWorkspaces: [
       "activeWorkspace", "allStoredTabs", "privateWindowOrDisabled", "promiseInitialized", "getWorkspaces", "isSpaceLocked",
       "changeWorkspaceWithID", "moveTabToWorkspace", "createAndSaveWorkspace", "removeWorkspace", "reorderWorkspace",
-      "saveWorkspace", "workspaceElement", "getActiveWorkspace",
+      "saveWorkspace", "workspaceElement", "getActiveWorkspace", "lastSelectedWorkspaceTabs", "_emptyTab",
     ],
+    gBrowser: ["_findTabToBlurTo", "zenHandleTabMove"],
   },
   folders: { gZenFolders: ["createFolder"], gZenWorkspaces: ["allTabGroups"] },
-  "split view": { gZenViewSplitter: ["splitTabs", "removeGroup"] },
-  glance: { gZenGlanceManager: ["openGlance", "closeGlance", "fullyOpenGlance", "splitGlance", "getFocusedTab"] },
+  "split view": { gZenViewSplitter: ["splitTabs", "removeGroup", "removeTabFromGroup", "_data", "MAX_TABS"] },
+  glance: {
+    gZenGlanceManager: [
+      "openGlance", "manageTabClose", "fullyOpenGlance", "splitGlance", "getFocusedTab", "getTabOrGlanceParent", "fillOverlay",
+    ],
+  },
   essentials: { gZenPinnedTabManager: ["addToEssentials", "removeEssentials"] },
   "compact mode": { gZenCompactModeManager: ["preference"] },
 };
@@ -35,10 +41,8 @@ export async function missingParts(win) {
   return [...missing, ...files.flat()];
 }
 
-/** True once after Zen has been updated, and at the very first start. */
-export function isNewZen() {
-  const version = `${Services.appinfo.version} ${Services.appinfo.appBuildID}`;
-  const isNew = Services.prefs.getStringPref(VERSION_PREF, "") !== version;
-  Services.prefs.setStringPref(VERSION_PREF, version);
-  return isNew;
-}
+const versionOfZen = () => `${Services.appinfo.version} ${Services.appinfo.appBuildID}`;
+
+/** True after an update of Zen, and at the very first start, until the check has worked once. */
+export const isNewZen = () => Services.prefs.getStringPref(VERSION_PREF, "") !== versionOfZen();
+export const rememberZen = () => Services.prefs.setStringPref(VERSION_PREF, versionOfZen());

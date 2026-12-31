@@ -1,6 +1,7 @@
 /** Finds and describes tabs. Leaves out private windows and locked workspaces. */
 import { ToolError } from "./Errors.sys.mjs";
 import { redact } from "./Secrets.sys.mjs";
+import { inTime } from "./Turns.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -36,7 +37,7 @@ export class Tabs {
     if (!win) {
       throw new ToolError("No usable Zen window is open. Private windows are not available.");
     }
-    await win.gZenWorkspaces.promiseInitialized;
+    await inTime(win.gZenWorkspaces.promiseInitialized);
     return win;
   }
 
@@ -109,6 +110,7 @@ export class Tabs {
     const flags = {
       selected: tab.selected,
       unloaded: tab.hasAttribute("pending"),
+      still_loading: tab.linkedPanel && tab.linkedBrowser.webProgress?.isLoadingDocument, // Asking an unloaded tab would load it.
       opened_by_claude: this.isOwn(tab),
       glance: tab.hasAttribute("zen-glance-tab"),
     };

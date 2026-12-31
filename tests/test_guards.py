@@ -1,4 +1,6 @@
 """Attacks on the rules that protect money, accounts and secret fields. Most come from a review."""
+import re
+import time
 import unittest
 
 from base import PageCase
@@ -96,6 +98,160 @@ class ConsentTests(PageCase):
         self.assertIn("PRESSED f1", content["page"])
 
 
+class StepTests(PageCase):
+    """Buttons whose label is a single word such as Delete, and those that only say yes to a question."""
+
+    page = "steps.html"
+    prefs = {SEND_PREF: "[]"}
+
+    def tearDown(self):
+        super().tearDown()
+        self.zen.bridge("Object.values(bridge.steps).forEach(list => list.forget(arguments[0]))", self.site)
+
+    def pressed(self):
+        return re.search(r"Nothing pressed|PRESSED .*", self.zen.ok("page_text", tab=self.tab))[0]
+
+    def click(self, name, answer=None):
+        """Returns the question. Without an answer, there must be none."""
+        find = {"tab": self.tab, "find": f'button "{name}"'}
+        if not answer:
+            self.zen.ok("click", **find)
+            return None
+        before = self.pressed()
+        text, success, content = self.zen.call_and_answer(answer, "click", **find)
+        self.assertEqual(success, answer != "cancel", content)
+        self.assertIn(before if answer == "cancel" else f": {name}", self.pressed())
+        return text
+
+    def refused(self, tool, **arguments):
+        """The call asks, and the user says no. Returns the question."""
+        before = self.pressed()
+        text, success, _ = self.zen.call_and_answer("cancel", tool, tab=self.tab, **arguments)
+        self.assertFalse(success)
+        self.assertEqual(self.pressed(), before)
+        return text
+
+    def test_words(self):
+        labels = {
+            "always": ["Delete repository", "Delete this project", "Delete my website", "Domain löschen", "Remove account", "Konto entfernen",
+                       "Cancel subscription", "Cancel my booking", "Abo kündigen", "Bestellung stornieren", "Empty trash", "Papierkorb leeren",
+                       "Delete forever", "Place bid", "Gebot abgeben", "Complete reservation", "Withdraw funds", "Buy now", "Allow access"],
+            "press": ["Subscribe", "Subscribe for €5", "Abonnieren", "Start free trial", "Testphase starten", "Upgrade to Pro", "Sell", "Transfer"],
+            "delete": ["Delete", "DELETE", "Lö\u00adschen", "Delete comment", "Nachricht löschen", "Yes, delete it", "Erase all"],
+            "send": ["Send", "Comment", "Approve", "Freigeben", "Vote", "Genehmigen", "Jetzt teilen", "Save and send"],
+            "delete send": ["Send and delete", "Merge & delete branch", "Senden und löschen"],
+            None: ["Cancel", "Abbrechen", "Add to cart", "Zur Kasse", "Remove filter", "Sign in", "Next", "Subscribers", "Deleted files", "Undelete",
+                   "Sent", "Orders", "Accept all cookies", "Upvote", "Project settings", "Share", "Bidirectional", "Papierkorb", "Repository"],
+        }
+        found = dict(self.zen.bridge("""
+            const { consequenceIn, stepsOf } = ChromeUtils.importESModule(`resource://${host}/Secrets.sys.mjs`);
+            return arguments[0].map(label => [label, consequenceIn(label) ? "always" : stepsOf(label).join(" ") || null]);
+        """, sum(labels.values(), [])))
+        self.assertEqual(found, {label: kind for kind, names in labels.items() for label in names})
+
+    def test_deleting(self):
+        text = self.click("Delete", "cancel")
+        self.assertIn(f"“Delete” on {self.site}", text)
+        self.assertIn("delete something", text)
+        self.click("Delete", "accept")
+        self.click("Delete", "cancel")  # Yes was for once.
+        self.click("Löschen", "cancel")
+        self.assertIn("“Subscribe”", self.click("Subscribe", "accept"))
+
+    def test_deleting_until_zen_closes(self):
+        self.click("Delete", "extra1")
+        for name in ("Delete", "Löschen", "Delete comment"):
+            self.click(name)
+            self.assertIn(f": {name}", self.pressed())
+        for name in ("Delete repository", "Subscribe", "Send", "Send and delete"):
+            self.click(name, "cancel")
+        menu = str(self.zen.menu())
+        self.assertIn("also deleting", menu)
+        self.assertNotIn("also sending", menu)
+        self.zen.bridge("bridge.forgetSite(arguments[0])", self.site)
+        self.zen.bridge("bridge.sites.allow(arguments[0])", self.site)
+        self.click("Delete", "cancel")
+
+    def test_sending_is_not_deleting(self):
+        self.click("Send", "extra1")
+        self.click("Send")
+        self.click("Delete comment", "cancel")
+
+    def test_rows_and_choices(self):
+        """A click on a row does not press the buttons in it, and choosing something does nothing yet."""
+        self.zen.ok("click", tab=self.tab, find="Holiday pictures")
+        self.assertIn(": row", self.pressed())
+        self.assertIn('cell "Verified"', self.outline())
+        self.assertIn("form.html", self.zen.ok("click", tab=self.tab, find='clickable "Report (3)"')["url"])
+        self.zen.ok("navigate", tab=self.tab, to="back")
+        self.click("Delete all of them", "cancel")
+        self.click("Delete for good", "cancel")
+        self.click("Edit it")
+        self.assertIn(": Edit it", self.pressed())
+        self.zen.ok("click", tab=self.tab, find="Bank transfer")
+        self.assertIn(": Bank transfer", self.pressed())
+        self.zen.ok("click", tab=self.tab, find='tab "Transfer"')
+        self.refused("click", find="Publish")  # A switch works at once.
+        self.zen.ok("form_input", tab=self.tab, find="With the chosen ones", value="Move")
+        self.refused("form_input", find="With the chosen ones", value="Delete")
+
+    def test_other_names_for_deleting(self):
+        self.click("Delete all", "cancel")  # Beside a field for searching
+        self.click("Send search")
+        self.assertNotIn('form "', self.outline())  # It is not named after the first field in it.
+        self.click("Delete the message from Jane Doe about the meeting on Monday", "cancel")
+        self.assertIn("“Delete (fa-trash-can)”", self.refused("click", ref=self.ref("button [")))
+        for name in ('link "Delete"', "Erase it", "Delete page Del", "Erase page Del"):
+            self.refused("click", find=name)
+        self.zen.ok("screenshot", tab=self.tab)
+        x, y = self.zen.bridge("""
+            return new Promise(resolve => {
+              const { messageManager } = bridge.tabs.find(arguments[0]).linkedBrowser;
+              messageManager.addMessageListener("test:box", ({ data }) => resolve(data));
+              messageManager.loadFrameScript("data:,(" + encodeURIComponent(`() => {
+                const box = content.document.getElementById("around").getBoundingClientRect();
+                sendAsyncMessage("test:box", [box.x + 3, box.y + 3]);
+              }`) + ")()", false);
+            });
+        """, self.tab)
+        self.refused("click", x=x, y=y)  # Beside the button, but on what belongs to it.
+
+    def test_links_are_names_of_pages(self):
+        for name in ("Delete a page", "Subscribe"):
+            self.assertIn("form.html", self.zen.ok("click", tab=self.tab, find=f'link "{name}"')["url"])
+            self.zen.ok("navigate", tab=self.tab, to="back")
+
+    def test_yes_to_a_question(self):
+        """OK says nothing by itself. The user gets to see what the page asks."""
+        self.click("File options")
+        self.click("Cancel")
+        self.click("File options")
+        self.assertIn("Delete “report.pdf”? You cannot get it back.", self.click("OK", "cancel"))
+        self.click("OK", "accept")
+        self.click("Disk options")
+        self.assertIn("and then delete all old files.", self.click("Proceed", "cancel"))
+        self.click("Cancel")
+        self.click("Plan options")
+        self.assertIn("You will buy the big plan.", self.click("Continue", "cancel"))
+        self.click("No")
+        self.click("View options")
+        self.click("Yes")
+        self.assertIn(": Yes", self.pressed())
+
+    def test_nobody_to_ask(self):
+        trigger = self.zen.ok("trigger_create", name="x", tab=self.tab, when={"text": "Nothing pressed"},
+                              steps=[{"do": "click", "find": 'button "Delete"'}])["trigger"]
+        self.assertIn("needs the user's agreement", str(self.zen.ok("wait_for", trigger=trigger, seconds=5)))
+        self.zen.bridge("bridge.scripts.allow(arguments[0])", self.site)
+        press = "document.querySelector('button').click()"
+        self.assertIn("Not pressed", str(self.zen.ok("run_js", tab=self.tab, code=press)))
+        self.zen.ok("run_js", tab=self.tab, code=f"setTimeout(() => {press}, 200)")
+        time.sleep(1)
+        self.assertEqual(self.pressed(), "Nothing pressed")
+        self.click("Delete", "accept")
+        self.zen.bridge("bridge.scripts.forget(arguments[0])", self.site)
+
+
 class SendingTests(PageCase):
     """What others can read needs a yes, once or for the site until Zen closes."""
 
@@ -104,7 +260,7 @@ class SendingTests(PageCase):
 
     def tearDown(self):
         super().tearDown()
-        self.zen.bridge("bridge.sends.forget(arguments[0])", self.site)
+        self.zen.bridge("bridge.steps.send.forget(arguments[0])", self.site)
 
     def page_text(self):
         return self.zen.ok("page_text", tab=self.tab)
@@ -160,6 +316,158 @@ class SendingTests(PageCase):
         result = self.zen.ok("run_js", tab=self.tab, code="document.querySelector('[aria-label=Send]').click()")
         self.assertIn("Not pressed", str(result))
         self.assertIn("Nothing sent", self.page_text())
+
+
+class ChatTests(PageCase):
+    """Chats are built in many ways. Nothing may be sent in any of them before the user has agreed."""
+
+    page = "chats.html#input"
+    prefs = {SEND_PREF: "[]"}
+    several_lines = ("strict", "pointer", "body", "far", "crowded", "parts", "slots", "picture", "arrow", "icon", "plane", "link", "bare", "hash",
+                     "hinted")
+    one_line = ("input", "attach")
+    late = ("late", "lateinput")
+
+    def chat(self, kind):
+        tab = self.zen.ok("tab_open", url=f"{self.site}/chats.html#{kind}")["id"]
+        self.addCleanup(self.zen.call, "tab_close", tabs=[tab])
+        return tab
+
+    def text(self, tab):
+        return self.zen.ok("page_text", tab=tab)
+
+    def check(self, kind, tool, answer="cancel", tab=None, **params):
+        """The call has to ask before anything is sent."""
+        tab = tab or self.chat(kind)
+        text, success, content = self.zen.call_and_answer(answer, tool, tab=tab, **params)
+        self.assertRegex(text, r"“Send( Strg\+Enter| \(.*(send|paper-plane).*\))?” on", kind)
+        self.assertEqual(success, answer == "accept", content)
+        self.assertIn("Nothing sent" if answer == "cancel" else "SENT", self.text(tab), kind)
+        return tab, content
+
+    def test_enter(self):
+        for kind in self.several_lines + self.one_line + self.late:
+            with self.subTest(kind):
+                tab = self.chat(kind)
+                self.zen.ok("type", tab=tab, find="Text", text="hello")
+                for keys in ("Enter", "shift+Enter", "ctrl+Enter") if kind in ("input", "strict", "late") else ("Enter",):
+                    self.check(kind, "key", tab=tab, keys=keys)
+
+    def test_submit(self):
+        for kind in ("input", "strict", "pointer", "parts", "attach"):
+            with self.subTest(kind):
+                tab, _ = self.check(kind, "type", find="Text", text="hello", submit=True)
+                self.check(kind, "type", "accept", tab=tab, find="Text", text="again", submit=True)
+                self.assertIn('SENT "again"', self.text(tab))
+
+    def test_button_that_comes_with_the_text(self):
+        for kind in self.late:
+            with self.subTest(kind):
+                tab, content = self.check(kind, "type", find="Text", text="hello", submit=True)
+                self.assertIn("in the field, but it was not sent", content)
+                self.check(kind, "key", "accept", tab=tab, keys="Enter")
+                self.assertIn('SENT "hello"', self.text(tab))
+        tab = self.chat("late")
+        self.zen.ok("type", tab=tab, find="Text", text="one\ntwo\nthree")
+        self.assertIn("Nothing sent", self.text(tab))
+        self.check("late", "key", "accept", tab=tab, keys="Enter")
+        self.assertIn(r'SENT "one\ntwo\nthree"', self.text(tab))
+
+    def test_enter_right_after_the_text(self):
+        """The next step can come before the page has shown its button."""
+        chains = (
+            [{"do": "type", "find": "Text", "text": "a"}, {"do": "key", "keys": "Enter"}],
+            [{"do": "type", "find": "Text", "text": "a"}, {"do": "type", "text": "\n"}],
+            [{"do": "click", "find": "Text"}, {"do": "key", "keys": "a"}, {"do": "key", "keys": "Enter"}],
+            [{"do": "type", "find": "Text", "text": "a", "submit": True}],
+        )
+        fill = [{"do": "form_input", "find": "Text", "value": "a"}, {"do": "key", "keys": "Enter"}]
+        for kind in self.late:
+            for steps in [*chains, *([fill] if kind == "lateinput" else [])]:
+                with self.subTest(kind, steps=steps):
+                    tab = self.chat(f"{kind}-150")
+                    trigger = self.zen.ok("trigger_create", name="x", tab=tab, when={"text": "Nothing sent"}, steps=steps)["trigger"]
+                    self.zen.call("wait_for", trigger=trigger, seconds=3)
+                    self.assertIn("Nothing sent", self.text(tab))
+                    self.assertIn("Send", self.zen.ok("read_page", tab=tab))  # The text has arrived.
+
+    def test_lines(self):
+        for kind in self.several_lines:
+            with self.subTest(kind):
+                tab = self.chat(kind)
+                self.zen.ok("type", tab=tab, find="Text", text="one\ntwo")
+                self.assertIn("Nothing sent", self.text(tab))
+                if kind in ("strict", "pointer", "parts"):
+                    self.check(kind, "key", "accept", tab=tab, keys="Enter")
+                    self.assertIn(r'SENT "one\ntwo"', self.text(tab))
+        for kind in ("input", "attach", "lateinput"):
+            self.check(kind, "type", find="Text", text="one\ntwo")  # A field with one line has no other use for Enter.
+
+    def test_buttons_in_disguise(self):
+        for kind in ("pointer", "picture", "arrow", "icon", "plane", "link", "hash", "hinted"):
+            with self.subTest(kind):
+                tab = self.chat(kind)
+                ref = re.findall(r"\[(d\d+e\d+)\]", self.zen.ok("read_page", tab=tab))[-1]  # The field comes first.
+                self.check(kind, "click", tab=tab, ref=ref)
+                self.check(kind, "click", "accept", tab=tab, ref=ref)
+
+    def test_yes_that_comes_late(self):
+        """The question stays open, and the answer counts when Claude asks again for what is left to do."""
+        self.zen.chrome("Services.prefs.setIntPref('extensions.zenBridge.answerSeconds', 1)")
+        self.addCleanup(self.zen.chrome, "Services.prefs.clearUserPref('extensions.zenBridge.answerSeconds')")
+        for steps in ([("type", {"find": "Text", "text": "hello", "submit": True})],
+                      [("type", {"find": "Text", "text": "hello"}), ("key", {"keys": "Enter"})]):
+            tab = self.chat("late-150")
+            for tool, params in steps[:-1]:
+                self.zen.ok(tool, tab=tab, **params)
+            tool, params = steps[-1]
+            self.zen.answer_next("accept", delay=1.8)
+            self.assertIn("no answer yet", self.zen.error(tool, tab=tab, **params))
+            time.sleep(1.8)
+            self.assertIn("Nothing sent", self.text(tab))
+            self.zen.ok("key", tab=tab, keys="Enter")
+            self.assertIn('SENT "hello"', self.text(tab))
+
+    def test_triggers(self):
+        for steps in ([{"do": "type", "find": "Text", "text": "a\nb"}], [{"do": "type", "find": "Text", "text": "a", "submit": True}]):
+            for kind in ("input", "late", "lateinput"):
+                with self.subTest(kind):
+                    tab = self.chat(kind)
+                    created = self.zen.ok("trigger_create", name="x", tab=tab, when={"text": "Nothing sent"}, steps=steps)
+                    self.zen.call("wait_for", trigger=created["trigger"], seconds=3)
+                    self.assertIn("Nothing sent", self.text(tab))
+
+    def test_choosing_what_to_do(self):
+        tab = self.chat("tabs")
+        self.zen.ok("type", tab=tab, find="Text", text="5", submit=True)
+        self.assertIn('SENT "5"', self.text(tab))
+
+    def test_fields_without_a_button(self):
+        """As in Discord, or with a bar that holds several. Only the name of the field shows what Enter does."""
+        for kind, name in (("named", "Message #search"), ("german", "Nachricht an alle"), ("both", "Search or type a message"), ("hint", ""),
+                           ("tools", "Text")):
+            with self.subTest(kind):
+                tab = self.chat(kind)
+                ref = re.search(r"textbox.*\[(d\d+e\d+)\]", self.zen.ok("read_page", tab=tab))[1]
+                self.zen.ok("click", tab=tab, ref=ref)
+                self.zen.ok("key", tab=tab, keys="o")
+                for tool, params in (("key", {"keys": "Enter"}), ("type", {"text": "x", "submit": True})):
+                    text, success, _ = self.zen.call_and_answer("cancel", tool, tab=tab, **params)
+                    self.assertIn(f"“Enter ({name or 'Write a reply…'})” on", text)
+                    self.assertFalse(success)
+                    self.assertIn("Nothing sent", self.text(tab))
+                self.zen.call_and_answer("accept", "key", tab=tab, keys="Enter")
+                self.assertIn('SENT "o', self.text(tab))
+        tab = self.chat("search")
+        self.zen.ok("type", tab=tab, find="Search messages", text="one", submit=True)
+        self.assertIn("SENT", self.text(tab))
+
+    def test_buttons_of_something_else(self):
+        """Nothing near the field shows that this is a chat, so Enter is just a key."""
+        for text, submit in (("one\n", False), ("one", True)):
+            tab = self.chat("other")
+            self.zen.ok("type", tab=tab, find="Text", text=text, submit=submit)
+            self.assertIn('SENT "one"', self.text(tab))
 
 
 class TrickTests(PageCase):
@@ -360,6 +668,13 @@ class FrameTests(PageCase):
         self.zen.ok("type", tab=self.tab, find="Frame field", text="hi")
         self.assertIn("frame typed hi", self.outline())
         self.zen.forget(self.other_site)
+
+    def test_permission_for_a_frame_is_in_the_menu(self):
+        self.zen.bridge("bridge.steps.send.allow(arguments[0])", self.other_site)
+        self.assertIn(f"{self.other_site} | Only as part of other pages, also sending | Remove", self.zen.menu())
+        self.zen.menu(press=f"Remove {self.other_site}")
+        self.assertNotIn(self.other_site, str(self.zen.menu()))
+        self.assertFalse(self.zen.bridge("return bridge.steps.send.isAllowed(arguments[0])", self.other_site))
 
     def test_trigger_cannot_open_a_frame(self):
         ref = self.ref('iframe "Inner"')

@@ -131,6 +131,15 @@ class TriggerTests(PageCase):
         self.assertNotIn("FAILED", state["log"][0]["result"])
         self.assertIn("Count 1", self.zen.ok("page_text", tab=self.tab))
 
+    def test_notes_without_a_service_for_notifications(self):
+        """As in all tests, because they run without the desktop. Then Zen shows the note itself."""
+        for i in range(5):
+            self.assertNotIn("FAILED", self.zen.ok("run_steps", steps=[{"do": "notify", "text": f"Note {i} <b>x</b>"}]))
+        labels = self.zen.chrome("return gNotificationBox.allNotifications.map(entry => entry.messageText?.textContent ?? entry.message)")
+        self.assertEqual(len(labels), 3, labels)
+        self.assertIn("Zen Bridge: Note 4 <b>x</b>", labels[0])
+        self.zen.chrome("gNotificationBox.removeAllNotifications(true)")
+
     def test_trigger_inside_a_chain(self):
         result = self.zen.ok("run_steps", tab=self.tab, steps=[
             {"do": "trigger_create", "name": "x", "when": {"text": "Status ready"},

@@ -1,9 +1,8 @@
 /** Takes requests from the native host and runs actions of a fixed list, one at a time or as a chain. */
-import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { AddonGuard } from "./AddonGuard.sys.mjs";
 import { Agents } from "./Agents.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
-import { isNewZen, missingParts } from "./Health.sys.mjs";
+import { isNewZen, missingParts, rememberZen } from "./Health.sys.mjs";
 import { Pages, parseUrl } from "./Pages.sys.mjs";
 import { Sites } from "./Sites.sys.mjs";
 import { Tabs } from "./Tabs.sys.mjs";
@@ -17,10 +16,8 @@ const AlertNotification = Components.Constructor(
 
 const PAUSED_PREF = "extensions.zenBridge.paused";
 const MAX_STEPS = 50;
-/** Zen may get stuck in one change. The next one does not wait longer than this. */
-const MAX_CHANGE = 10000;
-
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const NOTICE = "zen-bridge-notice";
+const MAX_NOTICES = 3;
 
 /** Actions that work on one tab. In a chain they use the tab of the step before. */
 const TAB_ACTIONS = new Set([
@@ -29,16 +26,6 @@ const TAB_ACTIONS = new Set([
 ]);
 /** While one of these works in a tab, no other call may change the same tab. */
 const CHANGING = new Set(["navigate", "click", "hover", "type", "key", "scroll", "form_input", "run_js", "tab_close"]);
-/** These change Zen's own structure in several steps, so they run one after the other. */
-const ONE_AT_A_TIME = new Set([
-  "workspace_create", "workspace_select", "workspace_edit", "folder_create", "folder_edit", "tabs_move", "split_view",
-  "compact_mode",
-]);
-/** These show the user something else, so they wait while the user clicks or types. */
-const COMES_TO_FRONT = {
-  tab_select: () => true, workspace_select: () => true, split_view: () => true, glance: () => true,
-  tab_open: ({ select }) => select === true, workspace_create: ({ select }) => select !== false,
-};
 /** Nobody can answer questions when a trigger runs, so these are left out. */
 const NOT_IN_TRIGGERS = new Set([
   "workspace_delete", "folder_delete", "screenshot", "tabs_list", "trigger_create", "trigger_list", "trigger_delete",
@@ -91,15 +78,15 @@ export class Bridge {
     trigger_create: (params, ctx) => this.#createTrigger(params, ctx),
     trigger_list: (_, ctx) => this.triggers.list(ctx.agent),
     trigger_delete: ({ trigger }, ctx) => this.triggers.remove(trigger, ctx.agent),
-    tabs_move: params => this.zen.tabsMove(params),
+    tabs_move: (params, ctx) => this.zen.tabsMove(params, ctx),
     workspace_create: (params, ctx) => this.zen.workspaceCreate(params, ctx),
     workspace_select: (params, ctx) => this.zen.workspaceSelect(params, ctx),
     workspace_edit: params => this.zen.workspaceEdit(params),
     workspace_delete: (params, ctx) => this.zen.workspaceDelete(params, ctx),
     folder_create: (params, ctx) => this.zen.folderCreate(params, ctx),
-    folder_edit: params => this.zen.folderEdit(params),
+    folder_edit: (params, ctx) => this.zen.folderEdit(params, ctx),
     folder_delete: (params, ctx) => this.zen.folderDelete(params, ctx),
-    split_view: params => this.zen.splitView(params),
+    split_view: (params, ctx) => this.zen.splitView(params, ctx),
     glance: (params, ctx) => this.#glance(params, ctx),
     compact_mode: params => this.zen.compactMode(params),
     notify: params => this.#notify(params),
@@ -116,8 +103,12 @@ export class Bridge {
       isWatched: number => this.triggers.active.some(trigger => trigger.tab === number),
       onChange: (number, agent) => this.pages.mark(number, agent),
     });
-    this.sends = new Sites(text, { pref: "extensions.zenBridge.sendSites" });
-    const parts = { tabs: this.tabs, sites: this.sites, scripts: this.scripts, sends: this.sends, agents: this.agents, text };
+    /** Where the user does not want to be asked before each step of a kind. */
+    this.steps = {
+      send: new Sites(text, { pref: "extensions.zenBridge.sendSites" }),
+      delete: new Sites(text, { pref: "extensions.zenBridge.deleteSites" }),
+    };
+    const parts = { tabs: this.tabs, sites: this.sites, scripts: this.scripts, steps: this.steps, agents: this.agents, text };
     this.zen = new Zen(parts);
     this.pages = new Pages({ host, ...parts });
     this.triggers = new Triggers({
@@ -128,6 +119,7 @@ export class Bridge {
     });
     if (isNewZen()) {
       this.#checkZen().then(missing => {
+        rememberZen();
         if (missing.length) {
           this.#notify({ text: text("zenChanged", missing.join(", ")) });
         }
@@ -161,7 +153,8 @@ export class Bridge {
   get state() {
     const { agents, taken } = this.agents.list(number => this.#describe(number));
     return {
-      paused: this.#paused, sites: this.sites.list(), scripts: this.scripts.list(), sends: this.sends.list(), triggers: this.triggers.summary(),
+      paused: this.#paused, sites: this.sites.list(), scripts: this.scripts.list(), triggers: this.triggers.summary(),
+      sends: this.steps.send.list(), deletes: this.steps.delete.list(),
       agents, taken, blocked: this.addons.list(),
     };
   }
@@ -183,9 +176,7 @@ export class Bridge {
   }
 
   forgetSite(origin) {
-    this.sites.forget(origin);
-    this.scripts.forget(origin);
-    this.sends.forget(origin);
+    [this.sites, this.scripts, ...Object.values(this.steps)].forEach(list => list.forget(origin));
   }
 
   #describe(number) {
@@ -251,16 +242,6 @@ export class Bridge {
       throw new ToolError("Give the tab.");
     }
     this.agents.goOn(ctx.call);
-    if (COMES_TO_FRONT[method]?.(params)) {
-      await this.agents.screen(ctx.call);
-    }
-    if (ONE_AT_A_TIME.has(method)) {
-      (params.tabs ?? []).forEach(number => this.agents.check(number, ctx.agent));
-      const before = Promise.race([this.#lastChange.catch(() => {}), sleep(MAX_CHANGE)]);
-      const change = before.then(() => this.#actions[method](params, ctx));
-      this.#lastChange = change;
-      return change;
-    }
     return this.#inTabs(method, params, ctx, () => this.#actions[method](params, ctx));
   }
 
@@ -299,8 +280,6 @@ export class Bridge {
       agents.noteUse(number, ctx.agent);
     }
   }
-
-  #lastChange = Promise.resolve();
 
   #withNews(result, agent) {
     const news = this.agents.takeNews(agent);
@@ -458,27 +437,40 @@ export class Bridge {
       const texts = kind === "user"
         ? this.text("requestUser", tab.label.slice(0, 80), oneLine(reason))
         : this.text("requestAgent", tab.label.slice(0, 80), owner.name, ctx.agent.name, oneLine(reason));
-      return this.sites.confirm(tab.documentGlobal, `request ${kind} ${number}`, texts, {
+      return this.sites.confirm(tab.documentGlobal, `request ${kind} ${number} ${owner?.id}`, texts, {
         ...ctx, title: "requestTitle", yes: "requestYes", no: "requestNo",
       });
     };
     return this.agents.request({ tab: number, reason, seconds }, ctx.call, askUser);
   }
 
-  /** Only for steps, mainly those of triggers. */
+  /** Tells the user something, also for steps, mainly those of triggers. */
   #notify({ text }) {
-    const alert = new AlertNotification({ title: this.text("name"), text: (text ?? "").slice(0, 300) });
-    Cc["@mozilla.org/alerts-service;1"].getService(Ci.nsIAlertsService).showAlert(alert);
+    const title = this.text("name");
+    const message = (text ?? "").slice(0, 300);
+    try {
+      const alert = new AlertNotification({ title, text: message });
+      Cc["@mozilla.org/alerts-service;1"].getService(Ci.nsIAlertsService).showAlert(alert);
+    } catch {
+      // Not every Linux has a service for notifications. Then Zen itself shows it above the page.
+      const box = Services.wm.getMostRecentWindow("navigator:browser")?.gNotificationBox;
+      if (!box) {
+        throw new ToolError("The user could not be notified, because no window of Zen is open.");
+      }
+      const older = box.allNotifications.filter(entry => entry.getAttribute("value") === NOTICE);
+      older.slice(MAX_NOTICES - 1).forEach(entry => box.removeNotification(entry));
+      box.appendNotification(NOTICE, { label: `${title}: ${message}`, priority: box.PRIORITY_INFO_HIGH }, []).catch(console.error);
+    }
     return { notified: true };
   }
 
   async #glance({ action, url }, ctx) {
     if (action !== "open") {
-      return this.zen.glanceAction(action, ctx);
+      return this.zen.glance.change(action, ctx);
     }
     const uri = parseUrl(url);
     await this.pages.allow(uri, await this.tabs.mainWindow(), ctx);
-    const tab = await this.zen.glanceOpen(uri);
+    const tab = await this.zen.glance.open(uri, ctx);
     this.pages.take(tab, ctx);
     return this.tabs.describe(tab);
   }

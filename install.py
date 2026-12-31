@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -73,6 +74,20 @@ def build(target):
     print(f"Built {target}")
 
 
+def with_prefs(path):
+    """The settings for Zen Bridge come first, so that what the user has added to the file still counts."""
+    start, end = "// Zen Bridge, written by install.py --profile", "// End of Zen Bridge"
+    old = path.read_text() if path.exists() else ""
+    own = re.sub(rf"{re.escape(start)}\n.*?{re.escape(end)}\n", "", old, flags=re.DOTALL)
+    lines = [f"user_pref({json.dumps(name)}, {json.dumps(value)});" for name, value in PROFILE_PREFS.items()]
+    return "\n".join([start, *lines, end, own])
+
+
+def quoted(argument):
+    """For the Exec line of a launcher, which has rules for quotes on top of those for all of its texts."""
+    return '"' + re.sub(r'(["`$\\])', r"\\\1", str(argument)).replace("\\", "\\\\").replace("%", "%%") + '"'
+
+
 def make_profile():
     """A Zen just for Claude, next to the user's own one."""
     zen = next(filter(None, map(shutil.which, PROGRAM_NAMES)), None)
@@ -81,12 +96,11 @@ def make_profile():
     install_host()
     profile, launcher = profile_paths()
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lines = "".join(f"user_pref({json.dumps(name)}, {json.dumps(value)});\n" for name, value in PROFILE_PREFS.items())
-    write(profile / "user.js", b"// Written by install.py --profile\n" + lines.encode())
+    write(profile / "user.js", with_prefs(profile / "user.js").encode())
     build(profile / f"extensions/{EXTENSION_ID}.xpi")
     write(launcher, "\n".join([
         "[Desktop Entry]", "Type=Application", "Name=Zen for Claude", "Comment=A Zen of its own for Claude",
-        f'Exec="{zen}" --new-instance --name zen-for-claude --profile "{profile}"',
+        f"Exec={quoted(zen)} --new-instance --name zen-for-claude --profile {quoted(profile)}",
         "Icon=zen-browser", "StartupWMClass=zen-for-claude", "Categories=Network;WebBrowser;", "",
     ]).encode())
     print(f"Installed {launcher}\n\nStart “Zen for Claude” from your applications. Your own Zen stays as it is.")

@@ -33,7 +33,7 @@ const PARAMS = {
 /** What each action takes. Nothing else gets through, because rules could depend on what is there. */
 const ACTIONS = {
   tabs_list: "", tab_open: "url workspace container select", tab_close: "tabs", tab_select: "tab",
-  navigate: "tab to", read_page: "tab interactive query ref max_chars", page_text: "tab offset max_chars",
+  navigate: "tab to", read_page: "tab interactive query ref offset max_chars", page_text: "tab offset max_chars",
   screenshot: "tab", click: "tab ref find x y button count", hover: "tab ref find x y",
   type: "tab text ref find replace submit", key: "tab keys repeat", scroll: "tab direction amount ref find",
   form_input: "tab ref find value", run_js: "tab code seconds",

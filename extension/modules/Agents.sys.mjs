@@ -4,6 +4,7 @@
  */
 import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
+import { inTurn, isAsking } from "./Front.sys.mjs";
 
 /** The first one is Claude's own colour. Dark text is readable on all of them. */
 const COLORS = ["#d97757", "#6fa8dc", "#7dbb8a", "#b79ae0", "#d9b04c", "#e08bb0", "#63bfc4", "#a9b665"];
@@ -206,18 +207,37 @@ export class Agents {
     }
   }
 
-  /** Waits until the user does not click or type anywhere, before something else comes to the front. */
-  async screen(call) {
+  /** Waits until the user neither clicks or types anywhere nor has a question to answer. */
+  async screen(win, call) {
     const end = ChromeUtils.now() + (call.unattended ? PATIENCE_OF_TRIGGERS : PATIENCE);
-    while (ChromeUtils.now() - this.#lastTouch < USER_TIME) {
+    for (;;) {
       this.goOn(call);
+      const asking = isAsking(win);
+      if (!asking && ChromeUtils.now() - this.#lastTouch >= USER_TIME) {
+        return;
+      }
       if (ChromeUtils.now() > end) {
         throw new ToolError(
-          "The user is typing or clicking in Zen right now, so nothing else can come to the front. Go on in the background without this step, or try again later."
+          `${asking ? "Zen is asking the user something" : "The user is typing or clicking in Zen"} right now, so nothing else can come to the front. ` +
+            "Go on in the background without this step, or try again later."
         );
       }
       await sleep(50);
     }
+  }
+
+  /** Runs an action that brings something to the front, once the user is ready for it. */
+  async toFront(win, call, action) {
+    let done;
+    while (!done) {
+      await this.screen(win, call);
+      await inTurn(async () => {
+        if (!isAsking(win)) {
+          done = { result: await action() };
+        }
+      });
+    }
+    return done.result;
   }
 
   /** Lets others work in the tabs of this call, for example while it waits for something. */

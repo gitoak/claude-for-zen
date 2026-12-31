@@ -30,6 +30,7 @@ jobs:
         zen: [tested, latest]
         part:
           - test_agents
+          - test_front
           - test_scripts test_package test_install test_addons
           - test_pages test_connection test_zen
           - test_guards test_secrets test_attacks
@@ -54,7 +55,7 @@ jobs:
             gh release download --repo zen-browser/desktop --pattern "$file"
           fi
           tar -xJf "$file" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/zen/zen" --version
+      - run: '"$RUNNER_TEMP/zen/zen" --version'
       - name: Run the tests
         env:
           JOBS: 2

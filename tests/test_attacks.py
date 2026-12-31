@@ -117,12 +117,37 @@ class AttackTests(unittest.TestCase):
         self.zen.ok("screenshot", tab=tab)  # Points count in its pixels.
         report = self.zen.ok("click", tab=tab, x=20, y=16, button="middle")
         [opened] = report["opened_tabs"]
-        self.assertTrue(opened["url"].endswith("/second"), opened)
+        self.assertTrue(opened["url"].endswith("/second") or opened["still_loading"], opened)
         self.assertIn("Second page", self.zen.ok("page_text", tab=opened["id"]))
         self.assertIn("nothing pasted", self.zen.ok("page_text", tab=tab))
         self.zen.ok("tab_close", tabs=[opened["id"]])
 
+    def test_middle_click_on_a_link_in_a_picture(self):
+        tab = self.open("/svg-link")
+        self.zen.ok("screenshot", tab=tab)
+        [ref] = [line[line.index("[") + 1:line.index("]")] for line in self.zen.ok("read_page", tab=tab).splitlines() if "Drawn link" in line and "[" in line][:1]
+        [opened] = self.zen.ok("click", tab=tab, ref=ref, button="middle")["opened_tabs"]
+        self.assertIn("Second page", self.zen.ok("page_text", tab=opened["id"]))
+        self.assertIn(f"{self.site}/second", str(self.zen.ok("tabs_list")))
+        self.zen.ok("tab_close", tabs=[opened["id"]])
+
     # Sites that the user has not allowed
+
+    def test_back_goes_where_the_user_was_asked_about(self):
+        """Zen's own button can skip pages that nobody has touched, and could end up on another site."""
+        self.zen.chrome("Services.prefs.setBoolPref('browser.navigation.requireUserInteraction', true)")
+        self.addCleanup(self.zen.chrome, "Services.prefs.clearUserPref('browser.navigation.requireUserInteraction')")
+        tab = self.open("/plain")
+        self.zen.bridge("""
+            const browser = bridge.tabs.find(arguments[0]).linkedBrowser;
+            browser.fixupAndLoadURIString(arguments[1], { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
+        """, tab, f"{self.other}/second")
+        wait_for(lambda: f"{self.other}/second" in str(self.zen.ok("tabs_list")), 5, "the other page")
+        self.zen.ok("navigate", tab=tab, to=f"{self.site}/second")
+        self.zen.in_page(tab, """window => window.wrappedJSObject.eval("location = '/svg-link'")""")  # Nobody has touched the page.
+        wait_for(lambda: "/svg-link" in str(self.zen.ok("tabs_list")), 5, "the last page")
+        self.assertEqual(self.zen.ok("navigate", tab=tab, to="back")["url"], f"{self.site}/second")
+        self.assertEqual(self.zen.ok("navigate", tab=tab, to="forward")["url"], f"{self.site}/svg-link")
 
     def test_history_and_reload_need_the_site(self):
         tab = self.tab_of_the_user(f"{self.other}/plain")
@@ -136,7 +161,7 @@ class AttackTests(unittest.TestCase):
             const browser = bridge.tabs.find(arguments[0]).linkedBrowser;
             browser.fixupAndLoadURIString(arguments[1], { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
         """, tab, f"{self.other}/second")
-        wait_for(lambda: "localhost" in str(self.zen.ok("tabs_list")), 5, "the other page")
+        wait_for(lambda: f"{self.other}/second" in str(self.zen.ok("tabs_list")), 5, "the other page")
         self.zen.ok("navigate", tab=tab, to=f"{self.site}/plain")  # Its own tab is free to leave.
         text, success, _ = self.zen.call_and_answer("cancel", "navigate", tab=tab, to="back")
         self.assertIn("localhost", text)

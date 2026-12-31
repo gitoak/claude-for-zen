@@ -1,8 +1,9 @@
 """Zen's own features: workspaces, folders, essentials, split view, Glance and compact mode."""
+import time
 import unittest
 
 from base import PageCase
-from harness import wait_for
+from harness import at_once, wait_for
 
 
 class ZenTests(PageCase):
@@ -54,6 +55,36 @@ class ZenTests(PageCase):
         self.assertIsNone(self.space("Gone"))
         self.assertIn("last workspace", self.zen.error("workspace_delete", workspace=self.home))
 
+    def test_deleting_only_what_the_user_was_told(self):
+        """Other tabs can come in while Zen asks. A late yes does not count for them either."""
+        self.zen.ok("workspace_create", name="Full", select=False)
+        folder = self.zen.ok("folder_create", name="Full folder", workspace="Full")["folder"]["id"]
+        first = self.zen.ok("tab_open", url=f"{self.site}/form.html", workspace="Full")["id"]
+        self.zen.ok("tabs_move", tabs=[first], folder=folder)
+        come_in = f"""
+            const add = () => {{
+              const folder = gZenWorkspaces.allTabGroups.find(group => group.id === "{folder}");
+              const tab = gBrowser.addTrustedTab("{self.site}/other.html");
+              gZenWorkspaces.moveTabToWorkspace(tab, folder.getAttribute("zen-workspace-id"));
+              gBrowser.pinTab(tab);
+              folder.addTabs([tab]);
+            }};
+        """
+        for count, tool, params in ((1, "workspace_delete", {"workspace": "Full"}), (3, "folder_delete", {"folder": folder, "close_tabs": True})):
+            with self.subTest(tool):
+                self.zen.answer_next("accept", delay=1)
+                self.zen.bridge(f"{come_in} setTimeout(add, 700)")
+                self.assertIn("More tabs have come in", self.zen.error(tool, **params))
+                self.assertIn(f"({count})", self.zen.chrome("return testAnswered"))
+                self.assertIn("no answer yet", self.zen.error_and_late_yes(tool, **params))
+                self.zen.bridge(f"{come_in} add()")
+                text, success, _ = self.zen.call_and_answer("cancel", tool, **params)
+                self.assertFalse(success)
+                self.assertIn(f"({count + 2})", text)
+        self.assertIn("Full folder", str(self.zen.ok("tabs_list")))
+        _, success, message = self.zen.call_and_answer("accept", "workspace_delete", workspace="Full")
+        self.assertTrue(success, message)
+
     def test_tabs_move_between_workspaces(self):
         self.make_space("Other", select=False)
         self.zen.ok("tabs_move", tabs=[self.tab], workspace="Other")
@@ -91,6 +122,20 @@ class ZenTests(PageCase):
         self.assertIn("no tab", self.zen.error("page_text", tab=a))
         self.zen.call("tab_close", tabs=[b])
 
+    def test_folders_deleted_one_after_the_other(self):
+        """Zen removes a folder with an animation, so the inner one is still there when the outer one is to go."""
+        outer = self.zen.ok("folder_create", name="Outer", tabs=[self.tab])["folder"]["id"]
+        inner = self.zen.ok("folder_create", name="Inner", parent=outer)["folder"]["id"]
+        for folder in (inner, outer):
+            self.assertEqual(self.zen.ok("folder_delete", folder=folder)["tabs"], "kept")
+        self.assertNotIn("Outer", str(self.zen.ok("tabs_list")))
+        self.assertIn(self.tab, self.ids(self.space(self.home)["pinned"]))
+
+    def test_something_in_front_that_never_ends(self):
+        """The next one only waits for a while."""
+        self.zen.bridge("ChromeUtils.importESModule(`resource://${host}/Front.sys.mjs`).inTurn(() => new Promise(() => {}))")
+        self.zen.ok("tab_select", tab=self.tab)
+
     def test_folder_depth_and_other_workspace(self):
         self.make_space("Folders", select=False)
         parent = {}
@@ -127,6 +172,40 @@ class ZenTests(PageCase):
         self.assertIn("2 to 4", self.zen.error("split_view", tabs=[self.tab]))
         self.zen.ok("tab_close", tabs=tabs[1:])
 
+    def test_tabs_leave_their_split_view(self):
+        """Zen does not notice that by itself, and would go on with a view that has lost a tab."""
+        [first, second, third] = self.open(3)
+        self.make_space("Other", select=False)
+        folder = self.zen.ok("folder_create", name="Reading")["folder"]["id"]
+        views = "return gZenViewSplitter._data.map(group => group.tabs.map(tab => tab.group?.hasAttribute('split-view-group') && bridge.tabs.numberOf(tab)))"
+        for tool, target in (("tabs_move", {"folder": folder}), ("tabs_move", {"pinned": False}), ("tabs_move", {"workspace": "Other"}),
+                             ("tabs_move", {"essentials": True}), ("folder_create", {"name": "New"})):
+            with self.subTest(tool=tool, target=target):
+                self.zen.ok("tabs_move", tabs=[first], workspace=self.home)
+                self.zen.ok("tabs_move", tabs=[first], pinned=False)
+                self.zen.ok("split_view", tabs=[first, second])
+                self.assertEqual(self.zen.bridge(views), [[first, second]])
+                self.zen.ok(tool, tabs=[first], **target)
+                self.assertEqual(self.zen.bridge(views), [])
+                self.assertIn(second, self.ids(self.space(self.home)["tabs"]), "The other one was moved, too.")
+        self.zen.ok("split_view", tabs=[second, third])
+        self.zen.ok("split_view", tabs=[third, self.tab])  # Exactly these two, and nothing else.
+        self.assertEqual(self.zen.bridge(views), [[third, self.tab]])
+        self.zen.ok("tab_close", tabs=[first, second, third])
+        self.zen.ok("folder_delete", folder="New")
+        self.zen.ok("folder_delete", folder=folder)
+
+    def test_split_view_of_pinned_tabs(self):
+        """Zen shows a copy of the pinned one, which stays where it is."""
+        [pinned, other] = self.open(2)
+        self.zen.ok("tabs_move", tabs=[pinned], pinned=True)
+        shown = self.zen.ok("split_view", tabs=[pinned, other])["split_view"]
+        [copy] = [tab for tab in shown if tab != other]
+        self.assertNotEqual(copy, pinned)
+        self.assertIn(pinned, self.ids(self.space(self.home)["pinned"]))
+        self.assertIn("Back to the form", self.zen.ok("page_text", tab=copy))
+        self.zen.ok("tab_close", tabs=[copy, pinned, other])  # Without a question, because Claude has opened all of them.
+
     def test_split_view_in_one_chain(self):
         page = {"do": "tab_open", "url": f"{self.site}/other.html"}
         result = self.zen.ok("run_steps", steps=[
@@ -156,6 +235,184 @@ class ZenTests(PageCase):
         for enabled in (True, False):
             self.zen.ok("compact_mode", enabled=enabled)
             self.assertEqual(self.zen.ok("tabs_list")["compact_mode"], enabled)
+
+
+class GlanceTests(PageCase):
+    """Zen keeps a page in Glance and the one behind it as a pair, and gets stuck if that is torn apart."""
+
+    page = "other.html"
+
+    def setUp(self):
+        super().setUp()
+        self.home = next(w["name"] for w in self.zen.ok("tabs_list")["workspaces"] if w.get("selected"))
+        self.zen.ok("workspace_create", name="Single", select=False)  # It only has the empty tab that every workspace has.
+
+    def tearDown(self):
+        self.zen.ok("workspace_select", workspace=self.home)
+        super().tearDown()
+        self.zen.call_and_answer("accept", "workspace_delete", workspace="Single")
+
+    def glance_over(self, tab):
+        self.zen.ok("tab_select", tab=tab)
+        return self.zen.ok("glance", action="open", url=f"{self.site}/form.html")["id"]
+
+    def assertWorks(self):
+        glance = self.glance_over(self.tab)
+        self.zen.ok("glance", action="close")
+        self.assertIn("no tab", self.zen.error("page_text", tab=glance))
+
+    def pages(self):
+        return self.zen.chrome("return gBrowser.tabpanels.querySelectorAll('browser').length")
+
+    def look(self, tab):
+        """Zen dims the page behind, and nobody can click there."""
+        return self.zen.bridge("""
+            const box = bridge.tabs.find(arguments[0]).linkedBrowser.closest(".browserSidebarContainer");
+            return { opacity: getComputedStyle(box).display === "none" ? "hidden" : getComputedStyle(box).opacity, inert: !!box.inert };
+        """, tab)
+
+    def test_closing_the_pair(self):
+        before = self.pages()
+        for in_front in ("glance", "tab", "workspace"):
+            for closed in ("glance", "behind", "both"):
+                with self.subTest(in_front=in_front, closed=closed):
+                    behind = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+                    glance = self.glance_over(behind)
+                    if in_front == "tab":
+                        self.zen.ok("tab_select", tab=self.tab)
+                    elif in_front == "workspace":
+                        self.zen.ok("workspace_select", workspace="Single")
+                    tabs = {"glance": [glance], "behind": [behind], "both": [behind, glance]}[closed]
+                    gone = [glance] if closed == "glance" else [glance, behind]
+                    self.assertEqual(self.zen.ok("tab_close", tabs=tabs)["closed"], gone)
+                    if closed == "glance":
+                        self.zen.ok("tab_select", tab=behind)
+                        self.assertEqual(self.look(behind), {"opacity": "1", "inert": False})
+                        self.zen.ok("tab_close", tabs=[behind])
+                    self.assertEqual(self.pages(), before, "A page that nobody sees is still there.")
+        self.assertWorks()
+
+    def test_deleting_what_is_around_it(self):
+        folder = self.zen.ok("folder_create", name="Reading")["folder"]["id"]
+        self.zen.ok("workspace_create", name="Reading", select=False)
+        for target, tool, params in (({"folder": folder}, "folder_delete", {"folder": folder, "close_tabs": True}),
+                                     ({"workspace": "Reading"}, "workspace_delete", {"workspace": "Reading"})):
+            behind = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+            self.zen.ok("tabs_move", tabs=[behind], **target)
+            glance = self.glance_over(behind)
+            self.zen.ok("workspace_select", workspace="Single")
+            _, success, message = self.zen.call_and_answer("accept", tool, **params)
+            self.assertTrue(success, message)
+            self.assertIn("no tab", self.zen.error("page_text", tab=glance))
+            self.assertWorks()
+
+    def test_user_opens_it_while_the_workspace_goes(self):
+        behind = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+        self.zen.ok("workspace_create", name="Reading")
+        self.zen.ok("tabs_move", tabs=[behind], workspace="Reading")
+        self.zen.ok("tab_select", tab=behind)
+        self.zen.chrome("""
+            const { changeWorkspaceWithID } = Object.getPrototypeOf(gZenWorkspaces);
+            const [url] = arguments;
+            gZenWorkspaces.changeWorkspaceWithID = async function (...values) {
+              delete gZenWorkspaces.changeWorkspaceWithID;
+              await gZenGlanceManager.openGlance({
+                url, clientX: 50, clientY: 50, width: 10, height: 10, triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+              });
+              return changeWorkspaceWithID.apply(this, values);
+            };
+        """, f"{self.site}/form.html")
+        self.addCleanup(self.zen.chrome, "delete gZenWorkspaces.changeWorkspaceWithID")
+        _, success, message = self.zen.call_and_answer("accept", "workspace_delete", workspace="Reading")
+        self.assertFalse(success)
+        self.assertIn("More tabs have come in", message)
+        self.assertEqual(self.zen.chrome("return gZenWorkspaces.allStoredTabs.filter(tab => tab.hasAttribute('zen-glance-tab')).length"), 1)
+        _, success, message = self.zen.call_and_answer("accept", "workspace_delete", workspace="Reading")
+        self.assertTrue(success, message)
+        self.assertWorks()
+
+    def test_two_at_once(self):
+        """Zen itself only knows the page that it has shown last, and would hide that one, whichever is to be closed."""
+        for last in ("in front", "in the background", "closed"):
+            with self.subTest(last=last):
+                other = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+                first, second = self.glance_over(other), self.glance_over(self.tab)
+                if last == "in the background":
+                    self.zen.ok("workspace_select", workspace="Single")
+                elif last == "closed":
+                    self.zen.ok("tab_close", tabs=[second])
+                self.assertEqual(self.zen.ok("tab_close", tabs=[first])["closed"], [first])
+                self.assertEqual(self.look(other), {"opacity": "1", "inert": False})
+                if last != "closed":
+                    self.zen.ok("tab_select", tab=second)
+                    self.assertEqual(self.look(second), {"opacity": "1", "inert": False})
+                    self.assertTrue(self.look(self.tab)["inert"])
+                    self.zen.ok("glance", action="close")
+                self.zen.ok("tab_close", tabs=[other])
+                self.assertWorks()
+
+    def test_going_to_the_page_behind(self):
+        """Zen then shows Glance over it."""
+        other = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+        glance = self.glance_over(self.tab)
+        for before in (glance, other):
+            self.zen.ok("tab_select", tab=before)
+            self.zen.ok("tab_select", tab=self.tab)
+            self.assertTrue(self.zen.ok("tab_select", tab=glance)["selected"])
+        self.zen.ok("tab_close", tabs=[other])
+
+    def test_moving_only_the_page_in_front(self):
+        glance = self.glance_over(self.tab)
+        other = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+        self.addCleanup(self.zen.call, "tab_close", tabs=[other])
+        for tool, params in (("tabs_move", {"tabs": [glance], "workspace": "Single"}), ("tabs_move", {"tabs": [glance], "pinned": True}),
+                             ("split_view", {"tabs": [glance, other]}), ("folder_create", {"name": "New", "tabs": [glance]})):
+            self.assertIn("lies in Glance", self.zen.error(tool, **params))
+        self.assertNotIn("'New'", str(self.zen.ok("tabs_list")))
+        self.zen.ok("tabs_move", tabs=[self.tab], workspace="Single")  # The page behind takes it along.
+        [space] = [w for w in self.zen.ok("tabs_list")["workspaces"] if w["name"] == "Single"]
+        self.assertLessEqual({self.tab, glance}, {tab["id"] for tab in space["tabs"]})
+        self.zen.ok("tab_select", tab=glance)
+        self.zen.ok("glance", action="expand")
+        self.zen.ok("tabs_move", tabs=[glance], workspace=self.home)
+        self.zen.ok("tab_close", tabs=[glance])
+
+    def test_user_goes_to_another_tab_meanwhile(self):
+        """Zen then never finishes. The page waits over the one behind it."""
+        other = self.zen.ok("tab_open", url=f"{self.site}/fields.html")["id"]
+        self.zen.ok("tab_select", tab=self.tab)
+        leave = "const tab = bridge.tabs.find(arguments[0]); setTimeout(() => { gBrowser.selectedTab = tab; }, 250)"
+        start = time.time()
+        glance, _ = at_once(
+            lambda: self.zen.ok("glance", action="open", url=f"{self.site}/form.html"),
+            lambda: self.zen.bridge(leave, other),
+        )
+        self.assertLess(time.time() - start, 4)
+        self.assertTrue(glance["glance"] and glance["opened_by_claude"] and "selected" not in glance, glance)
+        self.assertIn("Order form", self.zen.ok("page_text", tab=glance["id"]))
+        self.zen.ok("tab_close", tabs=[other, self.tab])
+        self.assertIn("no tab", self.zen.error("page_text", tab=glance["id"]))
+
+    def test_user_stays_on_the_page_in_front(self):
+        """As if the page had asked whether to leave it, and the user had said no."""
+        glance = self.glance_over(self.tab)
+        browser = "[...gBrowser.tabs].find(tab => tab.hasAttribute('zen-glance-tab')).linkedBrowser"
+        self.zen.chrome(f"window.testAsked = 0; {browser}.permitUnload = () => ({{ permitUnload: !++window.testAsked }})")
+        self.assertIn(f"Still open: {glance}, {self.tab}", self.zen.error("tab_close", tabs=[self.tab]))
+        self.assertEqual(self.zen.chrome("return window.testAsked"), 1)
+        self.assertIn("still open", self.zen.error("glance", action="close"))
+        self.zen.chrome(f"delete {browser}.permitUnload")
+        self.zen.ok("glance", action="close")
+
+    def test_zen_never_comes_back(self):
+        """A page that crashes during an animation is enough for that."""
+        self.zen.ok("tab_select", tab=self.tab)
+        self.zen.chrome("gZenGlanceManager.openGlance = () => new Promise(() => {})")
+        try:
+            self.assertIn("has not finished", self.zen.error("glance", action="open", url=f"{self.site}/form.html"))
+        finally:
+            self.zen.chrome("delete gZenGlanceManager.openGlance")
+        self.assertWorks()
 
 
 class PrivacyTests(PageCase):

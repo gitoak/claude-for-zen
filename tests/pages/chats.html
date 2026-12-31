@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Chats page</title>
+<body></body>
+<script>
+  // Kinds of chats, chosen by the part of the address after #. All send with Enter, some also with Shift+Enter.
+  const button = '<button>Send</button>';
+  const area = '<textarea aria-label="Text"></textarea>';
+  const dot = '<svg width="9" height="9"><circle cx="4" cy="4" r="4"/></svg>';
+  const editor = '<div contenteditable role="textbox" aria-label="Text" style="min-height:20px;border:1px solid"></div>';
+  const kinds = {
+    input: `<div><input aria-label="Text">${button}</div>`,
+    strict: `<div>${area}${button}</div>`,
+    pointer: `<div>${editor}<div style="cursor:pointer;width:60px"><span>Send</span></div></div>`,
+    body: `${area}<br>${button}`,
+    late: `<div>${editor}<div id="place"></div></div>`,
+    lateinput: `<div><input aria-label="Text"><div id="place"></div></div>`,
+    far: `<div><div>${button}</div>${"<div>".repeat(8)}${editor}${"</div>".repeat(8)}</div>`,
+    parts: `<div><chat-field></chat-field></div>`,
+    crowded: `<div><div>${"<p>Old <b>text</b></p>".repeat(900)}</div><div>${editor}</div></div><div>${button}</div>`,
+    slots: `<div><chat-frame>${area}${button}</chat-frame></div>`,
+    picture: `<div>${area}<button><img src="" alt="Send" width="9" height="9"></button></div>`,
+    arrow: `<div>${area}<button aria-label="Send">➤</button></div>`,
+    icon: `<div>${editor}<button class="btn ChatInput_sendButton__x7">${dot}</button></div>`,
+    plane: `<div>${area}<span style="cursor:pointer"><i class="fa fa-paper-plane">${dot}</i></span></div>`,
+    hinted: `<div>${area}<button><span onclick="this.title = 'x'">Send</span> <kbd>Strg+Enter</kbd></button></div>`,
+    tabs: `<div><div role="tab" style="cursor:pointer">Send</div><input aria-label="Text"></div>`,
+    tools: `<div>${area}<div style="cursor:pointer"><button>Attach</button> <button>Send</button></div></div>`,
+    link: `<div>${area}<a href="javascript:void 0">Send</a></div>`,
+    bare: `<div>${area}<a onclick="return false">Send</a></div>`,
+    hash: `<div>${area}<a href="#" onclick="return false">Send</a></div>`,
+    named: `<div contenteditable role="textbox" aria-label="Message #search" style="min-height:20px;border:1px solid"></div>`,
+    german: `<input placeholder="Nachricht an alle">`,
+    hint: `<div contenteditable style="min-height:20px"><p data-placeholder="Write a reply…"><br></p></div>`,
+    both: `<div><input placeholder="Search or type a message"></div>`,
+    search: `<div><input placeholder="Search messages">${button}</div>`,
+    attach: `<form onsubmit="return false"><button>Attach</button><input aria-label="Text"><button type="button">Send</button></form>`,
+    other: `<div>${area}<div hidden>${button}</div></div><form>${button}</form><form role="search">${button}</form><a href="#x">Send</a><button><i class="fa fa-gear">${dot}</i></button><p>1</p><p>2</p><div>${button}</div>`,
+  };
+  const [kind, delay = 25] = location.hash.slice(1).split("-");
+  customElements.define("chat-field", class extends HTMLElement {
+    connectedCallback() {
+      const root = this.attachShadow({ mode: "closed" });
+      root.innerHTML = `<div>${editor}</div><div>${button}</div>`;
+      wire(root);
+    }
+  });
+  customElements.define("chat-frame", class extends HTMLElement {
+    connectedCallback() {
+      this.attachShadow({ mode: "closed" }).innerHTML = "<section><div><slot></slot></div></section>";
+    }
+  });
+  function wire(root) {
+    const field = root.querySelector("textarea, input, [contenteditable]");
+    const text = () => field.value ?? field.innerText;
+    const out = document.createElement("p");
+    out.textContent = "Nothing sent";
+    const send = () => {
+      out.textContent = `SENT ${JSON.stringify(text().trim())}`;
+    };
+    const press = event => {
+      const pressed = event.target.closest?.("button, [style*=pointer], a:not([href='#x'])");
+      return pressed && pressed.textContent !== "Attach" && send();
+    };
+    root.addEventListener("click", press);
+    field.addEventListener("keydown", event => {
+      if (event.key === "Enter" && (!event.shiftKey || ["input", "strict"].includes(kind))) {
+        event.preventDefault();
+        send();
+      }
+    });
+    field.addEventListener("input", () => {
+      field.querySelector("[data-placeholder]")?.removeAttribute("data-placeholder");
+      const place = root.querySelector("#place");
+      setTimeout(() => place && (place.innerHTML = text().trim() ? button : ""), delay);
+    });
+    document.body.append(out);
+  }
+  document.body.innerHTML = kinds[kind];
+  if (kind !== "parts") {
+    wire(document.body);
+  }
+</script>
+</html>

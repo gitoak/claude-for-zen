@@ -28,11 +28,13 @@ Tell the user about them instead.
 submit a form with personal data. Get that agreement before you put such a step into a chain \
 or a trigger.
 - Zen asks the user before you may use a new site, before you delete something of theirs, and \
-before you press buttons that pay, give access, send or publish. If they refuse, do not try another way.
+before you press buttons that pay, delete, give access, send or publish. If they refuse, do not try another way.
 - Passwords, codes and card data are hidden from you and you cannot type them. Never ask the \
 user to tell you one. Ask them to fill it in or sign in themselves in Zen."""
 
 TAB = {"type": "integer", "description": "Tab id from tabs_list or tab_open."}
+OFFSET = {"type": "integer", "minimum": 0, "description": "First character to return."}
+MAX_CHARS = {"type": "integer", "minimum": 500, "maximum": 200000, "description": "Default 30000."}
 REF = {"type": "string", "description": "Element ref from read_page, for example d3e12."}
 FIND = {
     "type": "string",
@@ -104,15 +106,14 @@ TOOLS = [
           "query": {"type": "string", "description": "Only lines that contain this text."},
           "ref": {"type": "string", "description": "Only this element and what it contains. For a frame of another site, "
                                                    "this asks the user for access."},
-          "max_chars": {"type": "integer", "minimum": 500, "maximum": 200000,
-                        "description": "Default 30000."}},
+          "offset": OFFSET,
+          "max_chars": MAX_CHARS},
          ["tab"], read_only=True),
     tool("page_text", "Read page text",
          "Return the visible text of a page, or the text of all pages of a PDF.",
          {"tab": TAB,
-          "offset": {"type": "integer", "minimum": 0, "description": "First character to return."},
-          "max_chars": {"type": "integer", "minimum": 500, "maximum": 200000,
-                        "description": "Default 30000."}},
+          "offset": OFFSET,
+          "max_chars": MAX_CHARS},
          ["tab"], read_only=True),
     tool("screenshot", "Take screenshot",
          "Take a picture of the visible part of a page. Coordinates for click and scroll are pixels in "
@@ -216,7 +217,7 @@ TOOLS = [
     # Zen
     tool("tabs_move", "Move tabs",
          "Move tabs to one place: a folder, a workspace, the essentials, or pinned or unpinned in their "
-         "workspace. Give exactly one target.",
+         "workspace. Give exactly one target. The tabs leave the split view that they are in.",
          {"tabs": {"type": "array", "items": TAB, "minItems": 1}, "folder": FOLDER, "workspace": WORKSPACE,
           "essentials": {"type": "boolean", "description": "true to add to the essentials."},
           "pinned": {"type": "boolean", "description": "true to pin, false to unpin."}},

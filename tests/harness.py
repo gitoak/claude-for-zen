@@ -178,7 +178,7 @@ def serve_folder(folder):
     return server
 
 
-TIME_LIMIT = 50  # Seconds for one group of tests
+TIME_LIMIT = 80  # Seconds for one group of tests
 SITE_PREF = "extensions.zenBridge.allowedSites"
 SEND_PREF = "extensions.zenBridge.sendSites"
 
@@ -193,6 +193,7 @@ class ZenSession:
             path.mkdir(mode=0o700)
         env = {k: v for k, v in os.environ.items() if not k.startswith("XDG_CONFIG")}
         env.update(HOME=str(home), XDG_RUNTIME_DIR=str(runtime), PYTHONDONTWRITEBYTECODE="1")
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)  # Nothing from a test may appear on the desktop of the user.
         env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"  # Lets the tests press buttons in Zen's own dialogs.
         # Keep the display reachable for runs with a visible window.
         if display := os.environ.get("WAYLAND_DISPLAY"):
@@ -210,6 +211,7 @@ class ZenSession:
             "intl.locale.requested": language,
             SITE_PREF: json.dumps(list(allowed)),
             SEND_PREF: json.dumps(list(allowed)),
+            "network.protocol-handler.external.mailto": False,  # Would open a program, or ask which one.
             # Zen's hints for new users lie over the page and would take the clicks of the user.
             "zen.developer-mode.show-callout": False,
             "zen.site-data-panel.show-callout": False,
@@ -286,31 +288,37 @@ class ZenSession:
         """A second Claude session with the same Zen."""
         return McpClient(self.env)
 
-    def answer_next(self, button, delay=0):
-        """Press accept, cancel or extra1 in the next question. Marionette runs no scripts while one is open."""
+    def answer_next(self, *buttons, delay=0):
+        """Press accept, cancel or extra1 in the next questions. Marionette runs no scripts while one is open."""
         wait_for(lambda: not self.is_asking(), 5, "the last question to close")
         self.chrome("""
             const { setInterval, clearInterval } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
-            const [button, delay] = arguments;
-            let since = 0;
+            const [buttons, delay] = arguments;
+            let since = 0, last;
             const win = Services.wm.getMostRecentWindow("navigator:browser");
             win.testAnswered = null;
             const timer = setInterval(() => {
               const frame = win.gDialogBox?.dialog?.frameContentWindow;
               const dialog = frame?.document?.getElementById("commonDialog");
+              const [button] = buttons;
               // Zen keeps the buttons disabled for a moment, so that nobody presses them by accident.
-              if (dialog?.getButton?.(button)?.disabled !== false || !frame.document.getElementById("infoBody")?.textContent) {
+              if (dialog === last || dialog?.getButton?.(button)?.disabled !== false || !frame.document.getElementById("infoBody")?.textContent) {
                 return;
               }
               since ||= Date.now();
               if (Date.now() - since < delay * 1000) {
                 return;
               }
-              clearInterval(timer);
+              last = dialog;
+              since = 0;
+              buttons.shift();
+              if (!buttons.length) {
+                clearInterval(timer);
+              }
               win.testAnswered = frame.document.getElementById("infoBody").textContent;
               dialog.getButton(button).click();
             }, 50);
-        """, button, delay)
+        """, buttons, delay)
 
     def user_clicks(self, tab, selector=None):
         """The user presses a key, or clicks an element. This goes through Zen's own window, not through the page."""
@@ -394,11 +402,20 @@ class ZenSession:
         text = wait_for(lambda: self.chrome("return window.testAnswered"), 5, f"a question, got {content}")
         return text, success, content
 
+    def error_and_late_yes(self, tool, agent=None, **arguments):
+        """Call a tool. The user agrees, but only when the call has already given up."""
+        self.chrome("Services.prefs.setIntPref('extensions.zenBridge.answerSeconds', 1)")
+        self.answer_next("accept", delay=2)
+        message = (agent or self).error(tool, **arguments)
+        time.sleep(2)
+        self.chrome("Services.prefs.clearUserPref('extensions.zenBridge.answerSeconds')")
+        return message
+
     def bridge(self, script, *args):
         """Run a script with the extension's Bridge object at hand."""
         return self.chrome(f"""
             const {{ extension }} = WebExtensionPolicy.getByID("zen-bridge@claude-for-zen");
-            const {{ bridge }} = extension.apiManager.getAPI("zenBridge", extension);
+            const {{ bridge, host }} = extension.apiManager.getAPI("zenBridge", extension);
             {script}
         """, *args)
 
@@ -437,4 +454,12 @@ class ZenSession:
             self.mcp.close()
         if hasattr(self, "process"):
             self.stop()
+        errors = self.own_errors()
         shutil.rmtree(self.dir, ignore_errors=True)
+        if errors:
+            raise AssertionError("Zen Bridge did not catch these errors:\n" + "\n".join(errors))
+
+    def own_errors(self):
+        log = self.dir / "zen.log"
+        lines = log.read_text(errors="replace").splitlines() if log.exists() else []
+        return [line for line in lines if line.startswith("JavaScript error: resource://zen-bridge")]

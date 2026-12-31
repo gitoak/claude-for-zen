@@ -46,6 +46,15 @@ class AddonTests(unittest.TestCase):
             })();
         """, str(path), source)
 
+    def install_from_web(self, path):
+        server = serve_folder(self.zen.dir)
+        try:
+            self.zen.chrome("Services.prefs.setBoolPref('extensions.install.requireSecureOrigin', false)")
+            return self.install(path, f"http://127.0.0.1:{server.server_address[1]}/{path.name}")
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def is_active(self, id=OTHER):
         return self.zen.chrome("return AddonManager.getAddonByID(arguments[0]).then(addon => addon?.isActive ?? null)", id)
 
@@ -68,6 +77,9 @@ class AddonTests(unittest.TestCase):
         self.assertTrue(self.is_active())
         self.assertNotIn("Sneaky", str(self.zen.menu()))
 
+        # That was about this file. A website could offer something else by the same name.
+        self.assertEqual(self.install_from_web(self.build("Sneaky2", version="2.0")), "refused")
+
         # Something that came into the profile in another way is switched off at the next start.
         self.zen.chrome("Services.prefs.clearUserPref(arguments[0])", ALLOWED)
         self.zen.quit()
@@ -79,17 +91,16 @@ class AddonTests(unittest.TestCase):
         wait_for(lambda: self.is_active() is False, 5, "the extension to be switched off again")
         self.zen.chrome("return AddonManager.getAddonByID(arguments[0]).then(addon => addon.uninstall())", OTHER)
 
+    def test_an_error_does_not_let_it_in(self):
+        """Zen installs an extension if the check breaks off with an error."""
+        self.zen.chrome("gNotificationBox.appendNotification = () => { throw new Error('broken') }")
+        self.assertEqual(self.install(self.build("Broken")), "refused")
+        self.assertIn("Broken", str(self.zen.menu()))
+
     def test_nothing_else_can_pass_for_zen_bridge(self):
         own = "zen-bridge@claude-for-zen"
         path = self.build("Zen Bridge", own, "99.0")
-        server = serve_folder(self.zen.dir)
-        try:
-            address = f"http://127.0.0.1:{server.server_address[1]}/{path.name}"
-            self.zen.chrome("Services.prefs.setBoolPref('extensions.install.requireSecureOrigin', false)")
-            self.assertEqual(self.install(path, address), "refused")
-        finally:
-            server.shutdown()
-            server.server_close()
+        self.assertEqual(self.install_from_web(path), "refused")
         version = self.zen.chrome("return AddonManager.getAddonByID(arguments[0]).then(addon => addon.version)", own)
         self.assertNotEqual(version, "99.0")
         self.assertIn("workspaces", self.zen.ok("tabs_list"))

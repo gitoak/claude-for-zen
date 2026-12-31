@@ -58,8 +58,9 @@ Each session, and each subagent that names itself, is an agent with its own colo
 - **Steps never mix.** Calls that change the same tab wait for each other, and so do changes to
   workspaces and folders. New tabs open in the workspace that the agent works in, wherever you are.
 - **Agents can ask for a tab.** The owner is told and can release it. If it does not answer, Zen asks you.
-- **You come first.** While you click or type in a tab, Claude waits, and nothing jumps to the front. The
-  Zen Bridge menu lists all agents with their tabs. *Take over* closes a tab to them until you give it back.
+- **You come first.** While you click or type in a tab, Claude waits. Nothing jumps to the front then, nor while
+  Zen asks you something. The Zen Bridge menu lists all agents with their tabs. *Take over* closes a tab to them
+  until you give it back.
 - **Nothing is left behind.** When a session ends, its tabs are free. Only a tab that one of its triggers
   still watches stays reserved, and your next session can read what the trigger has found.
 
@@ -70,9 +71,10 @@ Each session, and each subagent that names itself, is an agent with its own colo
 - **Passwords stay hidden.** Claude cannot see or fill password, code, key and card fields. They
   are black in screenshots and `[hidden]` in text. The clipboard and the websites of password
   managers are closed to it. You sign in yourself.
-- **Zen asks before big steps:** buttons that pay, delete an account or give access, closing your
+- **Zen asks before big steps:** buttons that pay, delete something or give access, closing your
   own tabs, deleting workspaces and folders. A yes counts for one press of the button you were
-  shown. Triggers can never ask, so they can never do these things.
+  shown. You can also allow buttons such as Delete for a site until Zen closes, but not for accounts and whole
+  projects. Triggers cannot ask, so they never do what still needs your yes.
 - **Zen asks before Claude sends something:** buttons such as Send, Post or Publish, and Enter in a chat. You
   can say yes once, or for that site until Zen closes.
 - **Scripts need a permission of their own** for each site. No script runs while a password or code is
@@ -88,8 +90,9 @@ Each session, and each subagent that names itself, is an agent with its own colo
 
 - Claude sees what a page shows. If a page prints a secret as normal text, only typical keys and
   values of four or more characters from fields that Zen knows to be secret are hidden.
-- Buttons that pay, delete or send are recognised by their English or German label. A page can give such a
-  button any other name, and some send with an icon that has no name at all.
+- Buttons that pay, delete or send are recognised by their English or German label, or by the technical name of
+  their icon. For OK and Yes, the dialog around them counts. In a chat without such a button, the name of the field
+  counts, such as “Message #general”. A page can use any other name for all of these, and then Zen does not ask.
 - A script has all rights of the page it runs in. Zen stops the usual ways to press pay and delete buttons,
   which helps against mistakes. A script that wants to get around that can: it can send the same request
   itself, or send what the page shows to another server. Allow scripts only where that would be acceptable.
@@ -144,7 +147,8 @@ Choose this if Claude should work with the logins, workspaces and folders that y
 **The two settings weaken this Zen profile.** Only privileged extensions reach workspaces and folders, and
 Mozilla does not sign those for others. So Zen has to accept extensions that nobody has checked. While Zen
 Bridge is on, it refuses all others of that kind itself, unless you allow one in its menu. That does not help
-while Zen Bridge is switched off, so set both back if you remove it.
+while Zen Bridge is switched off, so set both back if you remove it. What it has switched off stays off until
+you turn it on again in `about:addons`.
 
 ### Check a release
 

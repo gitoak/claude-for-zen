@@ -1,8 +1,12 @@
 /** Zen's own features: workspaces, folders, essentials, split view, Glance and compact mode. */
 import { setTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
+import { inTurn } from "./Front.sys.mjs";
+import { Glance, isInGlance, withGlance } from "./Glance.sys.mjs";
 import { containerName } from "./Tabs.sys.mjs";
+import { inTime } from "./Turns.sys.mjs";
 
+const MAX_ANIMATION = 3000;
 const LAYOUTS = { columns: "vsep", rows: "hsep", grid: "grid" };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 /** Even an empty folder has a hidden tab. Without it, Zen is just removing the folder, which takes a moment. */
@@ -15,6 +19,7 @@ export class Zen {
     this.sites = sites;
     this.agents = agents;
     this.text = text;
+    this.glance = new Glance({ tabs, agents });
   }
 
   /** The workspace that an agent works in. It stays the same if the user or another agent switches to another one. */
@@ -31,9 +36,50 @@ export class Zen {
     return space;
   }
 
-  /** Stops if another agent uses one of these tabs. */
+  /** Stops if another agent uses one of these tabs, or a page that lies over one in Glance. */
   #checkFree(tabs, { agent }) {
-    tabs.forEach(tab => this.agents.check(this.tabs.numberOf(tab), agent));
+    withGlance(tabs).forEach(tab => this.agents.check(this.tabs.numberOf(tab), agent));
+  }
+
+  #tabsIn(win, folder) {
+    return win.gZenWorkspaces.allStoredTabs.filter(tab => folder.contains(tab) && !tab.hasAttribute("zen-empty-tab"));
+  }
+
+  /**
+   * Asks the user before all these tabs are closed. Returns a function for the last moment before that. It stops if
+   * others have come in since then, or if somebody else uses one by now.
+   */
+  async #confirmClosing(win, id, find, ctx, ask) {
+    const agreed = find();
+    this.#checkFree(agreed, ctx);
+    const text = ask(String(agreed.length));
+    if (text) {
+      await this.sites.confirm(win, `${id} ${agreed.map(tab => this.tabs.numberOf(tab))}`, text, ctx);
+    }
+    return () => {
+      const tabs = find();
+      if (tabs.some(tab => !agreed.includes(tab))) {
+        throw new ToolError("More tabs have come in since the user was asked, so nothing was deleted. Try again. Zen then asks about all of them.");
+      }
+      this.#checkFree(tabs, ctx);
+      return tabs;
+    };
+  }
+
+  /** The tabs with these numbers, if this agent can give them another place. That changes the split view they are in. */
+  #movable(numbers, ctx) {
+    const tabs = this.tabs.findAll(numbers);
+    const views = tabs[0].documentGlobal.gZenViewSplitter._data;
+    this.#checkFree(tabs, ctx);
+    this.#checkFree(views.filter(view => view.tabs.some(tab => tabs.includes(tab))).flatMap(view => view.tabs), ctx);
+    const tab = tabs.find(isInGlance);
+    if (tab) {
+      throw new ToolError(
+        `Tab ${this.tabs.numberOf(tab)} lies in Glance, over another page. Make it a tab of its own first: ` +
+          "tab_select, then glance with the action expand."
+      );
+    }
+    return tabs;
   }
 
   #describeTab(tab, usedBy) {
@@ -184,15 +230,12 @@ export class Zen {
 
   // Workspaces
 
-  async workspaceCreate({ name, icon, container, select = true }, { agent }) {
+  async workspaceCreate({ name, icon, container, select = true }, { agent, call }) {
     const win = await this.tabs.mainWindow();
     const label = cleanName(name);
-    const space = await win.gZenWorkspaces.createAndSaveWorkspace(
-      label,
-      icon || undefined,
-      !select,
-      container ? this.tabs.containerId(container) : 0
-    );
+    const containerId = container ? this.tabs.containerId(container) : 0;
+    const create = () => inTime(win.gZenWorkspaces.createAndSaveWorkspace(label, icon || undefined, !select, containerId));
+    const space = await (select ? this.agents.toFront(win, call, create) : inTurn(create));
     if (!space) {
       throw new ToolError("Zen did not create the workspace.");
     }
@@ -202,37 +245,41 @@ export class Zen {
     return { workspace: { id: space.uuid, name: space.name } };
   }
 
-  async workspaceSelect({ workspace }, { agent }) {
+  async workspaceSelect({ workspace }, { agent, call }) {
     const win = await this.tabs.mainWindow();
-    const space = this.workspace(win, workspace);
-    await win.gZenWorkspaces.changeWorkspaceWithID(space.uuid);
-    if (agent) {
-      agent.workspace = space.uuid;
-    }
-    return { selected: space.name };
+    return this.agents.toFront(win, call, async () => {
+      const space = this.workspace(win, workspace);
+      await inTime(win.gZenWorkspaces.changeWorkspaceWithID(space.uuid));
+      if (agent) {
+        agent.workspace = space.uuid;
+      }
+      return { selected: space.name };
+    });
   }
 
   async workspaceEdit({ workspace, name, icon, container, position }) {
     const win = await this.tabs.mainWindow();
     const spaces = win.gZenWorkspaces;
-    const space = this.workspace(win, workspace);
-    if (position !== undefined && (position < 1 || position > spaces.getWorkspaces().length)) {
-      throw new ToolError(`The position must be between 1 and ${spaces.getWorkspaces().length}.`);
-    }
-    if (name !== undefined) {
-      space.name = cleanName(name);
-    }
-    if (icon !== undefined) {
-      space.icon = icon;
-    }
-    if (container !== undefined) {
-      space.containerTabId = this.tabs.containerId(container);
-    }
-    spaces.saveWorkspace(space);
-    if (position !== undefined) {
-      await spaces.reorderWorkspace(space.uuid, position - 1);
-    }
-    return { workspace: { id: space.uuid, name: space.name } };
+    return inTurn(async () => {
+      const space = this.workspace(win, workspace);
+      if (position !== undefined && (position < 1 || position > spaces.getWorkspaces().length)) {
+        throw new ToolError(`The position must be between 1 and ${spaces.getWorkspaces().length}.`);
+      }
+      if (name !== undefined) {
+        space.name = cleanName(name);
+      }
+      if (icon !== undefined) {
+        space.icon = icon;
+      }
+      if (container !== undefined) {
+        space.containerTabId = this.tabs.containerId(container);
+      }
+      spaces.saveWorkspace(space);
+      if (position !== undefined) {
+        await inTime(spaces.reorderWorkspace(space.uuid, position - 1));
+      }
+      return { workspace: { id: space.uuid, name: space.name } };
+    });
   }
 
   async workspaceDelete({ workspace }, ctx) {
@@ -245,20 +292,23 @@ export class Zen {
     const inside = () => spaces.allStoredTabs.filter(
       tab => tab.getAttribute("zen-workspace-id") === space.uuid && !tab.hasAttribute("zen-empty-tab")
     );
-    const count = inside().length;
-    this.#checkFree(inside(), ctx);
-    await this.sites.confirm(win, `workspace ${space.uuid}`, this.text("confirmWorkspace", space.name, String(count)), ctx);
-    this.#checkFree(inside(), ctx); // The user may have taken a long time to answer.
-    if (space.uuid === spaces.activeWorkspace) {
-      const next = spaces.getWorkspaces().find(
-        entry => entry.uuid !== space.uuid && !this.tabs.isLocked(win, entry.uuid)
-      );
-      if (!next) {
-        throw new ToolError("All other workspaces are locked.");
+    const check = await this.#confirmClosing(win, `workspace ${space.uuid}`, inside, ctx, count => this.text("confirmWorkspace", space.name, count));
+    const remove = async () => {
+      check();
+      if (space.uuid === spaces.activeWorkspace) {
+        const next = spaces.getWorkspaces().find(
+          entry => entry.uuid !== space.uuid && !this.tabs.isLocked(win, entry.uuid)
+        );
+        if (!next) {
+          throw new ToolError("All other workspaces are locked.");
+        }
+        await inTime(spaces.changeWorkspaceWithID(next.uuid));
       }
-      await spaces.changeWorkspaceWithID(next.uuid);
-    }
-    await Promise.race([spaces.removeWorkspace(space.uuid), sleep(3000)]);
+      await this.#closeGlances(check());
+      check(); // Until here, the user could still open a page there.
+      await Promise.race([spaces.removeWorkspace(space.uuid), sleep(3000)]);
+    };
+    await (space.uuid === spaces.activeWorkspace ? this.agents.toFront(win, ctx.call, remove) : inTurn(remove));
     return { deleted: space.name };
   }
 
@@ -266,56 +316,77 @@ export class Zen {
 
   async folderCreate({ name, parent, workspace, tabs = [] }, ctx) {
     const label = cleanName(name);
-    const items = tabs.length ? this.tabs.findAll(tabs) : [];
-    const win = items[0]?.documentGlobal ?? (await this.tabs.mainWindow());
-    const options = { label };
-    if (parent !== undefined) {
-      const outer = this.folder(win, parent);
-      this.#checkDepth(outer, 1);
-      outer.collapsed = false;
-      options.insertAfter = outer.groupContainer.lastElementChild;
-      options.workspaceId = outer.getAttribute("zen-workspace-id");
-    } else if (workspace !== undefined) {
-      options.workspaceId = this.workspace(win, workspace).uuid;
-    } else {
-      options.workspaceId = this.home(win, ctx).uuid;
-    }
-    const folder = win.gZenFolders.createFolder([], options);
-    this.#putInFolder(win, items, folder);
-    return { folder: { id: folder.id, name: folder.label, parent: folder.group?.label } };
+    const main = await this.tabs.mainWindow();
+    return inTurn(async () => {
+      const items = tabs.length ? this.#movable(tabs, ctx) : [];
+      const win = items[0]?.documentGlobal ?? main;
+      const options = { label };
+      if (parent !== undefined) {
+        const outer = this.folder(win, parent);
+        this.#checkDepth(outer, 1);
+        outer.collapsed = false;
+        options.insertAfter = outer.groupContainer.lastElementChild;
+        options.workspaceId = outer.getAttribute("zen-workspace-id");
+      } else if (workspace !== undefined) {
+        options.workspaceId = this.workspace(win, workspace).uuid;
+      } else {
+        options.workspaceId = this.home(win, ctx).uuid;
+      }
+      const folder = win.gZenFolders.createFolder([], options);
+      this.#putInFolder(win, items, folder);
+      await this.#follow(win);
+      return { folder: { id: folder.id, name: folder.label, parent: folder.group?.label } };
+    });
   }
 
-  async folderEdit({ folder: wanted, name, collapsed, parent, workspace }) {
-    const win = await this.tabs.mainWindow();
-    const folder = this.folder(win, wanted);
+  async folderEdit({ folder: wanted, name, collapsed, parent, workspace }, ctx) {
     if (parent !== undefined && workspace !== undefined) {
       throw new ToolError("Give either parent or workspace, not both.");
     }
-    if (name !== undefined) {
-      folder.name = cleanName(name);
-      folder.dispatchEvent(new win.CustomEvent("ZenFolderRenamed", { bubbles: true }));
-    }
-    if (parent !== undefined && parent !== "none") {
-      const outer = this.folder(win, parent);
-      if (outer === folder || folder.contains(outer)) {
-        throw new ToolError("A folder cannot be moved into itself.");
+    const win = await this.tabs.mainWindow();
+    return inTurn(async () => {
+      const folder = this.folder(win, wanted);
+      if (parent !== undefined || workspace !== undefined) {
+        this.#checkFree(this.#tabsIn(win, folder), ctx); // They move with it.
       }
-      this.#checkDepth(outer, this.#height(folder));
-      outer.collapsed = false;
-      this.#moveFolder(win, folder, outer.getAttribute("zen-workspace-id"), () =>
-        outer.groupContainer.append(folder)
-      );
-    } else if (parent === "none" || workspace !== undefined) {
-      const id = workspace !== undefined
-        ? this.workspace(win, workspace).uuid
-        : folder.getAttribute("zen-workspace-id");
-      const pinned = win.gZenWorkspaces.workspaceElement(id).pinnedTabsContainer;
-      this.#moveFolder(win, folder, id, () => pinned.insertBefore(folder, pinned.lastChild));
+      if (name !== undefined) {
+        folder.name = cleanName(name);
+        folder.dispatchEvent(new win.CustomEvent("ZenFolderRenamed", { bubbles: true }));
+      }
+      if (parent !== undefined && parent !== "none") {
+        const outer = this.folder(win, parent);
+        if (outer === folder || folder.contains(outer)) {
+          throw new ToolError("A folder cannot be moved into itself.");
+        }
+        this.#checkDepth(outer, this.#height(folder));
+        outer.collapsed = false;
+        this.#moveFolder(win, folder, outer.getAttribute("zen-workspace-id"), () =>
+          outer.groupContainer.append(folder)
+        );
+      } else if (parent === "none" || workspace !== undefined) {
+        const id = workspace !== undefined
+          ? this.workspace(win, workspace).uuid
+          : folder.getAttribute("zen-workspace-id");
+        const pinned = win.gZenWorkspaces.workspaceElement(id).pinnedTabsContainer;
+        this.#moveFolder(win, folder, id, () => pinned.insertBefore(folder, pinned.lastChild));
+      }
+      if (collapsed !== undefined) {
+        folder.collapsed = collapsed;
+      }
+      await this.#follow(win);
+      return { folder: { id: folder.id, name: folder.label, parent: folder.group?.label } };
+    });
+  }
+
+  /** If the tab in front now lies in another workspace, Zen goes there with it, as it does when the user moves a tab. */
+  async #follow(win) {
+    const { gBrowser, gZenWorkspaces: spaces } = win;
+    const front = win.gZenGlanceManager.getTabOrGlanceParent(gBrowser.selectedTab);
+    const space = front.getAttribute("zen-workspace-id");
+    if (space && space !== spaces.activeWorkspace) { // Essentials have none.
+      spaces.lastSelectedWorkspaceTabs[space] = front;
+      await inTime(spaces.changeWorkspaceWithID(space));
     }
-    if (collapsed !== undefined) {
-      folder.collapsed = collapsed;
-    }
-    return { folder: { id: folder.id, name: folder.label, parent: folder.group?.label } };
   }
 
   #moveFolder(win, folder, workspaceId, move) {
@@ -332,27 +403,39 @@ export class Zen {
     const folder = this.folder(win, wanted);
     const name = folder.label;
     if (!closeTabs) {
-      if (folder.allItems.some(isFolder)) {
-        throw new ToolError("This folder contains other folders. Move or delete those first.");
-      }
-      await folder.unpackTabs();
-      return { removed: name, tabs: "kept" };
+      return inTurn(async () => {
+        if (folder.allItems.some(isFolder)) {
+          throw new ToolError("This folder contains other folders. Move or delete those first.");
+        }
+        this.#checkFree(this.#tabsIn(win, folder), ctx);
+        const end = ChromeUtils.now() + MAX_ANIMATION;
+        while (folder.allItems.some(item => item.isZenFolder) && ChromeUtils.now() < end) {
+          await sleep(20); // Folders that were just deleted are still there for a moment, and Zen would trip over them.
+        }
+        await inTime(folder.unpackTabs());
+        return { removed: name, tabs: "kept" };
+      });
     }
-    const inside = () => [...win.gZenWorkspaces.allStoredTabs].filter(
-      tab => folder.contains(tab) && !tab.hasAttribute("zen-empty-tab")
-    );
-    const count = inside().length;
-    this.#checkFree(inside(), ctx);
-    if (count) {
-      await this.sites.confirm(win, `folder ${folder.id} ${count}`, this.text("confirmFolder", name, String(count)), ctx);
-    }
-    this.#checkFree(inside(), ctx); // The user may have taken a long time to answer.
-    await folder.delete();
+    const inside = () => this.#tabsIn(win, folder);
+    const check = await this.#confirmClosing(win, `folder ${folder.id}`, inside, ctx, count => count !== "0" && this.text("confirmFolder", name, count));
+    await inTurn(async () => {
+      await this.#closeGlances(check());
+      check();
+      await inTime(folder.delete());
+    });
     return { removed: name, tabs: "closed" };
+  }
+
+  /** Zen does not notice if a tab is taken out of a split view. It would go on with a view that has lost a part. */
+  #leaveSplitView(win, tabs) {
+    for (const tab of tabs) {
+      win.gZenViewSplitter.removeTabFromGroup(tab, undefined, { forUnsplit: true });
+    }
   }
 
   #putInFolder(win, items, folder) {
     const space = folder.getAttribute("zen-workspace-id");
+    this.#leaveSplitView(win, items);
     for (const tab of items) {
       if (tab.hasAttribute("zen-essential")) {
         win.gZenPinnedTabManager.removeEssentials(tab, false);
@@ -368,22 +451,32 @@ export class Zen {
 
   // Tabs
 
-  async tabsMove({ tabs, folder, workspace, essentials, pinned }) {
+  tabsMove({ tabs, folder, workspace, essentials, pinned }, ctx) {
     const targets = [folder, workspace, essentials, pinned].filter(target => target !== undefined);
     if (targets.length !== 1 || essentials === false) {
       throw new ToolError("Give exactly one target: folder, workspace, essentials: true or pinned.");
     }
-    const items = this.tabs.findAll(tabs);
-    const win = items[0].documentGlobal;
+    return inTurn(async () => {
+      const items = this.#movable(tabs, ctx);
+      const win = items[0].documentGlobal;
+      this.#moveTabs(win, items, { folder, workspace, essentials, pinned });
+      await this.#follow(win);
+      return { moved: items.map(tab => this.tabs.numberOf(tab)) };
+    });
+  }
+
+  #moveTabs(win, items, { folder, workspace, essentials, pinned }) {
     if (folder !== undefined) {
       this.#putInFolder(win, items, this.folder(win, folder));
     } else if (workspace !== undefined) {
       const space = this.workspace(win, workspace);
+      this.#leaveSplitView(win, items);
       for (const tab of items) {
         this.#release(win, tab);
         win.gZenWorkspaces.moveTabToWorkspace(tab, space.uuid);
       }
     } else if (essentials) {
+      this.#leaveSplitView(win, items);
       const rejected = items.filter(tab => !win.gZenPinnedTabManager.addToEssentials(tab));
       if (rejected.length) {
         throw new ToolError(
@@ -392,12 +485,12 @@ export class Zen {
         );
       }
     } else {
+      this.#leaveSplitView(win, items);
       for (const tab of items) {
         this.#release(win, tab);
         win.gBrowser[pinned ? "pinTab" : "unpinTab"](tab);
       }
     }
-    return { moved: items.map(tab => this.tabs.numberOf(tab)) };
   }
 
   /** Takes a tab out of the essentials and out of its folder. */
@@ -410,8 +503,14 @@ export class Zen {
     }
   }
 
+  async #closeGlances(tabs) {
+    for (const tab of tabs.filter(isInGlance)) {
+      await this.glance.close(tab);
+    }
+  }
+
   async tabClose({ tabs }, ctx) {
-    const items = this.tabs.findAll(tabs);
+    const items = withGlance(this.tabs.findAll(tabs));
     const foreign = items.filter(tab => !this.tabs.isOwn(tab));
     const win = items[0].documentGlobal;
     if (foreign.length) {
@@ -421,108 +520,87 @@ export class Zen {
       }
       await this.sites.confirm(win, `tabs ${foreign.map(tab => this.tabs.numberOf(tab))}`, this.text("confirmTabs", String(foreign.length), names.join("\n")), ctx);
     }
-    this.#checkFree(items, ctx); // Another agent may have started to use one of them meanwhile.
-    for (const tab of items) {
-      if (!tab.closing && tab.isConnected) {
-        win.gBrowser.removeTab(tab, { animate: false });
+    await inTurn(async () => {
+      this.#checkFree(items, ctx); // Another agent may have started to use one of them meanwhile.
+      await this.#closeGlances(items);
+      for (const tab of items) {
+        if (!tab.closing && tab.isConnected && !isInGlance(tab) && !tab.glanceTab) {
+          win.gBrowser.removeTab(tab, { animate: false });
+        }
       }
-    }
-    await sleep(100);
+      await sleep(100);
+    });
     const open = items.filter(tab => tab.isConnected && !tab.closing);
     if (open.length) {
       throw new ToolError(`Still open: ${open.map(tab => this.tabs.numberOf(tab)).join(", ")}. The page may be asking the user.`);
     }
-    return { closed: tabs };
+    return { closed: items.map(tab => this.tabs.numberOf(tab)) };
   }
 
   // Views
 
-  async splitView({ tabs, layout = "columns" }) {
-    const items = this.tabs.findAll(tabs);
-    const win = items[0].documentGlobal;
+  async splitView({ tabs, layout = "columns" }, ctx) {
+    const win = this.#movable(tabs, ctx)[0].documentGlobal;
     const splitter = win.gZenViewSplitter;
     if (layout === "none") {
-      const index = splitter._data.findIndex(group => group.tabs.includes(items[0]));
-      if (index < 0) {
-        throw new ToolError("This tab is not in a split view.");
-      }
-      splitter.removeGroup(index);
-      return { split_view: "ended" };
+      return inTurn(async () => {
+        const [tab] = this.#movable(tabs, ctx);
+        const index = splitter._data.findIndex(group => group.tabs.includes(tab));
+        if (index < 0) {
+          throw new ToolError("This tab is not in a split view.");
+        }
+        splitter.removeGroup(index);
+        return { split_view: "ended" };
+      });
     }
     if (!LAYOUTS[layout]) {
       throw new ToolError(`Unknown layout: ${layout}`);
     }
-    if (items.length < 2 || items.length > splitter.MAX_TABS) {
-      throw new ToolError(`A split view needs 2 to ${splitter.MAX_TABS} tabs.`);
-    }
-    if (items.some(tab => tab.hasAttribute("zen-essential"))) {
-      throw new ToolError("Essentials cannot be split.");
-    }
-    const spaces = new Set(items.map(tab => tab.getAttribute("zen-workspace-id")));
-    if (spaces.size > 1) {
-      throw new ToolError("The tabs are in different workspaces. Move them to one first.");
-    }
-    const [space] = spaces;
-    if (space && space !== win.gZenWorkspaces.activeWorkspace) {
-      await win.gZenWorkspaces.changeWorkspaceWithID(space);
-    }
-    win.gBrowser.selectedTab = items[0];
-    if (!splitter.splitTabs(items, LAYOUTS[layout])) {
-      throw new ToolError("Zen did not split these tabs.");
-    }
-    return { split_view: tabs, layout };
-  }
-
-  async glanceOpen(url) {
-    const win = await this.tabs.mainWindow();
-    if (!this.tabs.isUsable(win.gBrowser.selectedTab)) {
-      throw new ToolError("Glance needs an open page behind it. Select a tab first.");
-    }
-    if (win.gZenGlanceManager.getFocusedTab(1)) {
-      throw new ToolError("Glance is already open. Close it first.");
-    }
-    const area = win.windowUtils.getBoundsWithoutFlushing(win.gBrowser.tabpanels);
-    const tab = await win.gZenGlanceManager.openGlance({
-      url: url.spec,
-      clientX: area.width / 2,
-      clientY: area.height / 2,
-      width: 10,
-      height: 10,
-      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+    return this.agents.toFront(win, ctx.call, async () => {
+      const items = this.#movable(tabs, ctx);
+      if (items.length < 2 || items.length > splitter.MAX_TABS) {
+        throw new ToolError(`A split view needs 2 to ${splitter.MAX_TABS} tabs.`);
+      }
+      if (items.some(tab => tab.hasAttribute("zen-essential"))) {
+        throw new ToolError("Essentials cannot be split.");
+      }
+      const spaces = new Set(items.map(tab => tab.getAttribute("zen-workspace-id")));
+      if (spaces.size > 1) {
+        throw new ToolError("The tabs are in different workspaces. Move them to one first.");
+      }
+      const [space] = spaces;
+      if (space && space !== win.gZenWorkspaces.activeWorkspace) {
+        await inTime(win.gZenWorkspaces.changeWorkspaceWithID(space));
+        this.tabs.findAll(tabs); // The user may have closed one meanwhile.
+      }
+      this.#leaveSplitView(win, items);
+      win.gBrowser.selectedTab = items[0];
+      const group = splitter.splitTabs(items, LAYOUTS[layout]);
+      if (!group) {
+        throw new ToolError("Zen did not split these tabs.");
+      }
+      // If only some of the tabs are pinned, Zen leaves those in their place and shows copies of them.
+      for (const copy of group.tabs.filter(tab => !items.includes(tab))) {
+        this.tabs.markOwn(copy);
+        this.agents.claim(this.tabs.numberOf(copy), ctx.agent);
+      }
+      return { split_view: group.tabs.map(tab => this.tabs.numberOf(tab)), layout };
     });
-    if (!tab) {
-      throw new ToolError("Zen did not open Glance.");
-    }
-    return tab;
-  }
-
-  async glanceAction(action, ctx) {
-    const win = await this.tabs.mainWindow();
-    const glance = win.gZenGlanceManager;
-    const tab = glance.getFocusedTab(1);
-    if (!tab) {
-      throw new ToolError("Glance is not open.");
-    }
-    this.#checkFree([tab], ctx);
-    if (action === "close") {
-      await glance.closeGlance({ onTabClose: true });
-      return { glance: "closed" };
-    }
-    await (action === "split" ? glance.splitGlance() : glance.fullyOpenGlance());
-    return { glance: action === "split" ? "split" : "expanded", tab: this.tabs.numberOf(tab) };
   }
 
   async compactMode({ enabled }) {
     const win = await this.tabs.mainWindow();
     const manager = win.gZenCompactModeManager;
-    if (manager.preference !== enabled) {
-      manager.preference = enabled;
-      await sleep(600);
-    }
-    if (manager.preference !== enabled) {
-      throw new ToolError("Zen did not change compact mode. Try again in a moment.");
-    }
-    return { compact_mode: enabled };
+    return inTurn(async () => {
+      if (manager.preference !== enabled) {
+        manager.preference = enabled;
+        await sleep(600);
+      }
+      if (manager.preference !== enabled) {
+        throw new ToolError("Zen did not change compact mode. Try again in a moment.");
+      }
+      return { compact_mode: enabled };
+    });
   }
 }
 

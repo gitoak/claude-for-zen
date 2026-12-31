@@ -1,0 +1,47 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Steps page</title>
+<style>body{margin:10px;font:14px sans-serif} dialog{padding:20px} button{margin:3px}</style>
+<p id="out">Nothing pressed</p>
+<button>Delete</button>
+<button>Löschen</button>
+<button aria-label="Delete comment">✕</button>
+<button>Delete repository</button>
+<button>Subscribe</button>
+<button>Send</button>
+<button>Send and delete</button>
+<ul role="menu"><li role="menuitem" tabindex="0"><a href="#">Delete page</a> <kbd>Del</kbd></li></ul>
+<div role="button" tabindex="0" style="width:120px"><a>Erase page</a> <kbd>Del</kbd></div>
+<div id="card" style="cursor:pointer;width:200px;text-align:center"><a href="form.html">Report</a> (3)</div>
+<table><tr><td>Jane</td><td><span title="Verified" style="display:inline-block;width:9px;height:9px"></span></td></tr></table>
+<p><a href="form.html">Delete a page</a> <a href="form.html">Subscribe</a></p>
+<p id="links"><a href="/files/5/delete">Delete</a> <a href="form.html" data-method="delete">Erase it</a></p>
+<div id="row" style="cursor:pointer;width:300px">Holiday pictures <button>Delete all of them</button> <button aria-label="Delete for good">✕</button></div>
+<label><input type="radio" name="way">Bank transfer</label> <div role="tab">Transfer</div>
+<select aria-label="With the chosen ones"><option>Nothing</option><option>Move</option><option>Delete</option></select>
+<span role="switch" tabindex="0">Publish</span>
+<div id="around" style="cursor:pointer;padding:9px;width:90px"><button>Erase notes</button></div>
+<form onsubmit="return false"><input type="search" aria-label="Filter"><button type="button">Delete all</button><button type="button">Send search</button></form>
+<button id="icon"><i class="fa fa-trash-can" style="display:inline-block;width:20px;height:20px"></i></button>
+<div style="cursor:pointer;width:200px"><button aria-label="Edit it">✎</button> <button class="btn-trash"><i style="display:inline-block;width:9px;height:9px"></i></button></div>
+<button aria-label="Delete the message from Jane Doe about the meeting on Monday">✕</button>
+<button class="open" aria-label="File options">…</button>
+<button class="open" aria-label="View options">…</button>
+<button class="open" aria-label="Plan options">…</button>
+<button class="open" aria-label="Disk options">…</button>
+<dialog id="File"><p>Delete “report.pdf”? You cannot get it back.</p><button>Cancel</button><button>OK</button></dialog>
+<dialog id="View"><p>Show hidden files?</p><button>Cancel</button><button>Yes</button></dialog>
+<dialog id="Disk"><p>The disk is almost full, and nothing more can be stored on it. To go on, let the assistant make some room for new files, move the big ones to another disk and then delete all old files.</p><button>Cancel</button><button>Proceed</button></dialog>
+<dialog id="Plan"><p>You will buy the big plan.</p><button>No</button><button>Continue</button></dialog>
+<script>
+let number = 0;
+document.addEventListener('click', event => {
+  const button = event.target.closest('button, #row, #around, #links a, label, [role=tab], [role=switch], [role=button], [role=menuitem]');
+  if (!button) return;
+  if (button.matches('#links a')) event.preventDefault();
+  document.querySelector('dialog[open]')?.close();
+  if (button.className) {
+    document.getElementById(button.getAttribute('aria-label').split(' ')[0]).showModal();
+  } else if (!['Cancel', 'No'].includes(button.textContent)) {
+    document.getElementById('out').textContent = `PRESSED ${++number}: ${button.id || (button.getAttribute('aria-label') ?? button.textContent)}`;
+  }
+});
+</script></html>

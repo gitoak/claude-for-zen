@@ -1,6 +1,7 @@
 /** Asks the user which sites Claude may use, and remembers the answers. */
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
+import { ask as openInTurn } from "./Front.sys.mjs";
 
 /** How long a call waits for the user. The question stays open after that, and the next call gets the answer. */
 const answerTime = () => Services.prefs.getIntPref("extensions.zenBridge.answerSeconds", 150) * 1000;
@@ -139,7 +140,7 @@ async function showDialog(win, { title, text, buttons }) {
     flags |= prompt.BUTTON_TITLE_IS_STRING * prompt[`BUTTON_POS_${i}`];
   });
   win.getAttention();
-  const result = await prompt.asyncConfirmEx(
+  const result = await openInTurn(() => prompt.asyncConfirmEx(
     win.browsingContext,
     prompt.MODAL_TYPE_INTERNAL_WINDOW,
     title,
@@ -150,7 +151,7 @@ async function showDialog(win, { title, text, buttons }) {
     buttons[2] ?? null,
     null,
     false
-  );
+  ));
   return result.get("buttonNumClicked");
 }
 

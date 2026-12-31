@@ -1,7 +1,9 @@
 /** Opens, reads and operates web pages. Checks before each step whether Claude may use the site. */
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { ToolError } from "./Errors.sys.mjs";
+import { inTurn, onTabClose } from "./Front.sys.mjs";
 import { ZenBridgePageParent } from "./PageParent.sys.mjs";
+import { inTime } from "./Turns.sys.mjs";
 import { isVault } from "./Secrets.sys.mjs";
 import { displayUrl } from "./Tabs.sys.mjs";
 
@@ -10,6 +12,8 @@ const PAGE_TIMEOUT = 20000;
 const LOAD_TIMEOUT = 20000;
 const TITLE_TIMEOUT = 500;
 const MAX_START = 1000;
+/** Some pages open an empty tab first and give it its address later. */
+const MAX_BLANK = 3000;
 const FIND_TIMEOUT = 4000;
 const MAX_WAIT = 120;
 const ACTIVE_TIME = 4000;
@@ -21,6 +25,8 @@ const MAX_CHANGES = 40;
 const USER_EVENTS = ["mousedown", "keydown"];
 const SYSTEM_EVENTS = { capture: true, mozSystemGroup: true };
 
+/** What the user can choose instead of a yes for one press. */
+const ALWAYS = { send: "confirmSendAlways", delete: "confirmDeleteAlways" };
 const DIALOG = "The page shows a dialog. Only the user can answer it. Ask them to.";
 const ANY = Symbol("any address");
 
@@ -36,6 +42,10 @@ export class Pages {
   #imageScale = new WeakMap();
   /** What Claude last saw of a page, so that only changes have to be sent. */
   #seen = new WeakMap();
+  /** When a click of Claude has opened a tab. */
+  #opened = new WeakMap();
+  /** The document in each tab that has had the time to load. */
+  #arrived = new WeakMap();
   #active = new Map();
   /** The document in each tab that shows Claude's pointer. */
   #pointers = new WeakMap();
@@ -52,12 +62,12 @@ export class Pages {
     }
   };
 
-  constructor({ host, tabs, sites, scripts, sends, agents, text }) {
+  constructor({ host, tabs, sites, scripts, steps, agents, text }) {
     this.#host = host;
     this.tabs = tabs;
     this.sites = sites;
     this.scripts = scripts;
-    this.sends = sends;
+    this.steps = steps;
     this.agents = agents;
     this.text = text;
     ZenBridgePageParent.onSecret = global => this.#closeScripts(global);
@@ -76,6 +86,7 @@ export class Pages {
     }
     for (const win of this.#watched) {
       USER_EVENTS.forEach(type => win.removeEventListener(type, this.#noteUser, SYSTEM_EVENTS));
+      win.removeEventListener("TabClose", onTabClose);
     }
     this.tabs.windows().flatMap(win => [...win.gZenWorkspaces.allStoredTabs]).forEach(tab => unmark(tab));
     ChromeUtils.unregisterWindowActor(ACTOR);
@@ -87,6 +98,7 @@ export class Pages {
     for (const win of this.tabs.windows().filter(win => !this.#watched.has(win))) {
       this.#watched.add(win);
       USER_EVENTS.forEach(type => win.addEventListener(type, this.#noteUser, SYSTEM_EVENTS));
+      win.addEventListener("TabClose", onTabClose);
     }
   }
 
@@ -169,17 +181,18 @@ export class Pages {
       throw new ToolError("This tab is not loaded. Call tab_select first.");
     }
     const browser = tab.linkedBrowser;
-    await this.#leaveBlank(tab);
+    await this.#arrive(tab, ctx);
     await this.allow(browser.currentURI, tab.documentGlobal, ctx);
     const global = browser.browsingContext?.currentWindowGlobal;
     if (openDialogs(browser)) {
       throw new ToolError(DIALOG);
     }
-    if (!global) {
+    if (!global || global.documentURI.spec === "about:blank") {
       throw new ToolError("The page is changing. Try again.");
     }
-    if (global.documentURI.schemeIs("about")) {
-      throw new ToolError("The page could not be loaded. Zen shows an error page.");
+    const failure = failureOf(tab);
+    if (failure) {
+      throw new ToolError(failure);
     }
     // The user may have taken a long time to answer, so look at the document again.
     const owner = ownerOf(global);
@@ -201,13 +214,23 @@ export class Pages {
     }
   }
 
+  /** A click may have opened this tab a moment ago. Without this, its page would still look empty. */
+  async #arrive(tab, { watching }) {
+    await this.#leaveBlank(tab);
+    if (!watching && tab.linkedBrowser.webProgress?.isLoadingDocument && this.#arrived.get(tab.linkedBrowser) !== documentIn(tab)) {
+      await this.#during(tab.documentGlobal, async () => tab);
+    }
+  }
+
   /** A new tab shows an empty page until the first answer arrives, and so does one that was not loaded. */
-  async #leaveBlank(tab) {
-    const end = ChromeUtils.now() + LOAD_TIMEOUT;
+  async #leaveBlank(tab, time = LOAD_TIMEOUT) {
+    const end = ChromeUtils.now() + time;
     const browser = tab.linkedBrowser;
     const isBlank = () => [browser.currentURI, browser.browsingContext?.currentWindowGlobal?.documentURI]
       .some(uri => uri?.spec === "about:blank");
-    const isComing = () => browser.webProgress?.isLoadingDocument || tab.documentGlobal.SessionStore?.isTabRestoring?.(tab);
+    const isRestoring = () => tab.documentGlobal.SessionStore?.isTabRestoring?.(tab) && !isResting(tab);
+    const isComing = () => browser.webProgress?.isLoadingDocument || isRestoring() ||
+      ChromeUtils.now() - this.#opened.get(tab) < MAX_BLANK;
     while (!tab.closing && isBlank() && isComing() && ChromeUtils.now() < end) {
       await sleep(20);
     }
@@ -265,35 +288,45 @@ export class Pages {
 
   // Loading
 
-  /** Waits until a page has loaded far enough to be used, and has reacted to what was done. */
+  /**
+   * Waits until a page has loaded far enough to be used, and has reacted to what was done. Returns the buttons that it
+   * tried to press meanwhile, although the user has to agree to that.
+   */
   async #settle(tab, watch) {
     const end = ChromeUtils.now() + LOAD_TIMEOUT;
     const browser = tab.linkedBrowser;
+    let stopped = [];
     while (ChromeUtils.now() < end && !tab.closing && !openDialogs(browser)) {
       const global = browser.browsingContext?.currentWindowGlobal;
       if (watch.isNavigating(browser) || !global) {
+        if (isResting(tab) && !watch.countOf(browser)) {
+          break;
+        }
         await sleep(15);
         continue;
       }
       if (!isWeb(global.documentURI) && !global.documentURI.schemeIs("blob")) {
-        return; // Zen's error page, or nothing at all
+        break; // Zen's error page, or nothing at all
       }
       const count = watch.countOf(browser);
       try {
-        await this.#ask(global, "settle");
+        const reply = await this.#ask(global, "settle");
+        stopped = [...stopped, ...(reply?.stopped ?? [])];
       } catch {
         await sleep(15);
         continue;
       }
       if (watch.countOf(browser) === count && global.isCurrentGlobal) {
-        return;
+        break;
       }
     }
+    return [...new Set(stopped)];
   }
 
   /** Runs something that may load a page, and waits for the result. Zen reports the start of a load a bit late. */
   async #during(win, action, { wait = true, address } = {}) {
     const watch = new Loads(win);
+    let stopped = [];
     try {
       const tab = await action();
       const end = ChromeUtils.now() + MAX_START;
@@ -301,9 +334,12 @@ export class Pages {
         await sleep(5);
       }
       if (wait) {
-        await this.#settle(tab, watch);
+        stopped = await this.#settle(tab, watch);
+        if (tab.linkedBrowser) { // Not if the action has closed the tab.
+          this.#arrived.set(tab.linkedBrowser, documentIn(tab));
+        }
       }
-      return { tab, noPage: watch.endedWithoutPage(tab.linkedBrowser) };
+      return { tab, stopped, noPage: watch.endedWithoutPage(tab.linkedBrowser) };
     } finally {
       watch.stop();
     }
@@ -312,21 +348,29 @@ export class Pages {
   async open({ url, workspace, container, select = false }, ctx, zen) {
     const uri = parseUrl(url);
     const win = await this.tabs.mainWindow();
-    const spaces = win.gZenWorkspaces;
-    const space = workspace === undefined ? zen.home(win, ctx) : zen.workspace(win, workspace);
-    const userContextId = container === undefined ? space?.containerTabId ?? 0 : this.tabs.containerId(container);
+    const findSpace = () => (workspace === undefined ? zen.home(win, ctx) : zen.workspace(win, workspace));
+    const own = container === undefined ? undefined : this.tabs.containerId(container);
+    findSpace(); // If there is none, the user need not be asked.
     await this.allow(uri, win, ctx);
-    const start = async () => {
+    if (select) {
+      await this.agents.screen(win, ctx.call); // Before the tab is there, so that none is left if the user is busy.
+    }
+    const add = () => {
+      const space = findSpace(); // It may be gone or locked by now.
       const tab = win.gBrowser.addTab(uri.spec, {
-        userContextId,
+        userContextId: own ?? space?.containerTabId ?? 0,
         triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
       });
       this.take(tab, ctx);
       if (space && tab.getAttribute("zen-workspace-id") !== space.uuid) {
-        spaces.moveTabToWorkspace(tab, space.uuid);
+        win.gZenWorkspaces.moveTabToWorkspace(tab, space.uuid);
       }
+      return tab;
+    };
+    const start = async () => {
+      const tab = await inTurn(add);
       if (select) {
-        await this.bringToFront(tab);
+        await this.bringToFront(tab, ctx);
       }
       this.#show(tab);
       return tab;
@@ -335,56 +379,64 @@ export class Pages {
     return this.#report(tab, ctx, noPage);
   }
 
-  async bringToFront(tab) {
+  bringToFront(tab, ctx) {
     const win = tab.documentGlobal;
-    const space = tab.getAttribute("zen-workspace-id");
-    if (space && space !== win.gZenWorkspaces.activeWorkspace) {
-      await win.gZenWorkspaces.changeWorkspaceWithID(space);
-    }
-    win.gBrowser.selectedTab = tab;
+    return this.agents.toFront(win, ctx.call, async () => {
+      this.tabs.find(this.tabs.numberOf(tab)); // It may have been closed by now.
+      this.#checkAgent(tab, ctx);
+      const space = tab.getAttribute("zen-workspace-id");
+      if (space && space !== win.gZenWorkspaces.activeWorkspace) {
+        await inTime(win.gZenWorkspaces.changeWorkspaceWithID(space));
+      }
+      win.gBrowser.selectedTab = tab;
+      if (![tab, tab.glanceTab].includes(win.gBrowser.selectedTab)) {
+        throw new ToolError("Zen did not bring this tab to the front. The user may be busy with something else in Zen.");
+      }
+    });
   }
 
   async select({ tab: number }, ctx) {
     const tab = this.tabs.find(number);
     this.#checkAgent(tab, ctx);
-    await this.#during(tab.documentGlobal, async () => {
-      await this.bringToFront(tab);
+    const show = () => this.#during(tab.documentGlobal, async () => {
+      await this.bringToFront(tab, ctx);
       await this.#leaveBlank(tab);
       return tab;
     });
-    return this.tabs.describe(tab);
+    await show();
+    if (tab.hasAttribute("pending")) {
+      await show(); // Another agent brought something else to the front before Zen had started to load this one.
+    }
+    const failed = failureOf(tab);
+    return { ...this.tabs.describe(tab), ...(failed ? { failed } : {}) };
   }
 
   async navigate({ tab: number, to }, ctx) {
     const tab = this.tabs.find(number);
     const browser = tab.linkedBrowser;
-    const steps = { back: browser.canGoBack, forward: browser.canGoForward, reload: true };
-    let load = () => browser[{ back: "goBack", forward: "goForward", reload: "reload" }[to]]();
+    const steps = { back: browser.canGoBackIgnoringUserInteraction, forward: browser.canGoForward, reload: true };
     if (steps[to] === false) {
       throw new ToolError(`This tab cannot go ${to}.`);
     }
     if (!this.tabs.isOwn(tab) && isWeb(browser.currentURI)) {
       await this.allow(browser.currentURI, tab.documentGlobal, ctx); // The user could lose what they have typed there.
     }
-    if (steps[to]) {
-      await this.allow(nextIn(browser, to), tab.documentGlobal, ctx);
-    } else {
-      const uri = parseUrl(to);
-      await this.allow(uri, tab.documentGlobal, ctx);
-      load = () =>
-        browser.fixupAndLoadURIString(uri.spec, {
-          triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
-        });
-    }
+    const uri = steps[to] ? nextIn(browser, to) : parseUrl(to);
+    await this.allow(uri, tab.documentGlobal, ctx);
     this.#checkAgent(tab, ctx); // The user may have taken a long time to answer.
-    const go = () => this.#during(tab.documentGlobal, async () => {
+    const open = () => browser.fixupAndLoadURIString(uri.spec, {
+      triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+    });
+    // Zen's own buttons skip pages that the user has not touched. That could lead to another site than the one checked here.
+    const moves = { back: () => browser.goBack(false), forward: () => browser.goForward(false), reload: () => browser.reload() };
+    const go = load => this.#during(tab.documentGlobal, async () => {
       this.#show(tab);
       load();
       return tab;
     }, { address: ANY });
-    let { noPage } = await go();
-    if (hasCrashed(tab) && to !== "back" && to !== "forward") {
-      ({ noPage } = await go()); // Right after a crash, Zen still tidies up the tab and can undo the first try.
+    let { noPage } = await go(moves[to] ?? open);
+    if (hasCrashed(tab)) {
+      ({ noPage } = await go(open)); // Right after a crash, Zen still tidies up the tab and can undo the first try.
     }
     return this.#report(tab, ctx, noPage);
   }
@@ -405,11 +457,9 @@ export class Pages {
     if (noPage) {
       info.no_page = "The address did not open a page. If it is a file, Zen has downloaded it.";
     }
-    if (browser.webProgress?.isLoadingDocument) {
-      info.still_loading = true;
-    }
-    if (global?.documentURI.schemeIs("about") && global.documentURI.spec !== "about:blank") {
-      info.failed = "Zen shows an error page.";
+    const failure = failureOf(tab);
+    if (failure) {
+      info.failed = failure;
     } else if (!ctx.quiet && global && !ctx.hurry && global.documentURI.spec !== "about:blank") {
       info.page = await this.news(tab);
     }
@@ -462,7 +512,7 @@ export class Pages {
 
   // Reading
 
-  async read({ tab: number, interactive = false, query, ref, max_chars: max = DEFAULT_CHARS }, ctx) {
+  async read({ tab: number, interactive = false, query, ref, offset = 0, max_chars: max = DEFAULT_CHARS }, ctx) {
     const { tab, browser, global } = await this.page(number, ctx);
     const start = ref ? this.#globalOf(ref, browser) : global;
     if (ref) {
@@ -480,8 +530,8 @@ export class Pages {
       const wanted = query.toLowerCase();
       lines = lines.filter(line => line.toLowerCase().includes(wanted));
     }
-    const text = cut(lines.join("\n"), 0, max, "Narrow the request or raise max_chars.");
-    return page(tab, text || (query ? "(Nothing on the page contains this text.)" : "(The page is empty.)"));
+    const text = cut(lines.join("\n"), offset, max, `Narrow the request, or continue with offset ${offset + max}.`);
+    return page(tab, text || (offset ? "(Nothing more.)" : query ? "(Nothing on the page contains this text.)" : "(The page is empty.)"));
   }
 
   async #outline(global, options, depth) {
@@ -520,7 +570,9 @@ export class Pages {
   async readText({ tab: number, offset = 0, max_chars: max = DEFAULT_CHARS }, ctx) {
     const { tab, global } = await this.page(number, ctx);
     const text = (await this.#ask(global, "text")).replace(/\n{3,}/g, "\n\n").trim();
-    return page(tab, cut(text, offset, max, `Continue with offset ${offset + max}.`) || "(No text.)");
+    const isLoading = tab.linkedBrowser?.webProgress?.isLoadingDocument;
+    return page(tab, cut(text, offset, max, `Continue with offset ${offset + max}.`) ||
+      (isLoading ? "(No text yet. The page is still loading.)" : "(No text.)"));
   }
 
   async screenshot({ tab: number }, ctx) {
@@ -620,14 +672,17 @@ export class Pages {
     const uri = parseUrl(address);
     const win = tab.documentGlobal;
     await this.allow(uri, win, ctx);
-    const opened = win.gBrowser.addTab(uri.spec, {
-      triggeringPrincipal: global.documentPrincipal, userContextId: tab.userContextId, openerBrowser: tab.linkedBrowser,
+    await inTurn(() => {
+      this.tabs.find(this.tabs.numberOf(tab)); // It may have been closed by now.
+      const opened = win.gBrowser.addTab(uri.spec, {
+        triggeringPrincipal: global.documentPrincipal, userContextId: tab.userContextId, openerBrowser: tab.linkedBrowser,
+      });
+      opened.openerTab = tab;
+      const space = tab.getAttribute("zen-workspace-id");
+      if (space && opened.getAttribute("zen-workspace-id") !== space) {
+        win.gZenWorkspaces.moveTabToWorkspace(opened, space);
+      }
     });
-    opened.openerTab = tab;
-    const space = tab.getAttribute("zen-workspace-id");
-    if (space && opened.getAttribute("zen-workspace-id") !== space) {
-      win.gZenWorkspaces.moveTabToWorkspace(opened, space);
-    }
   }
 
   /** Runs something in a tab and reports what came of it, with the tabs that the page has opened. */
@@ -637,20 +692,29 @@ export class Pages {
     const before = new Set(win.gBrowser.tabs);
     const windows = new Set(Services.wm.getEnumerator("navigator:browser"));
     const front = win.gBrowser.selectedTab;
-    const { noPage } = await this.#during(win, async () => {
+    const { noPage, stopped } = await this.#during(win, async () => {
       await action();
       return tab;
     }, options);
     const opened = [...win.gBrowser.tabs].filter(
       entry => !before.has(entry) && entry.openerTab === tab && this.tabs.isUsable(entry)
     );
-    opened.forEach(entry => this.take(entry, ctx));
+    for (const entry of opened) {
+      this.take(entry, ctx);
+      this.#opened.set(entry, ChromeUtils.now());
+    }
     if (front !== tab && front.isConnected && opened.some(entry => entry.selected)) {
       win.gBrowser.selectedTab = front; // Claude works in the background. The user stays where they are.
     }
+    await Promise.all(opened.map(entry => this.#leaveBlank(entry, MAX_START))); // For the address in the report
     const report = await this.#report(tab, ctx, noPage);
-    if (opened.length) {
-      report.opened_tabs = opened.map(entry => this.tabs.describe(entry));
+    if (stopped.length) {
+      report.held_back = `Since your script ran, the page cannot press this by itself: ${stopped.map(label => `“${label}”`).join(", ")}. ` +
+        "Use click, so that the user can agree, or load the page again and go on without a script.";
+    }
+    const open = opened.filter(entry => entry.isConnected && !entry.closing);
+    if (open.length) {
+      report.opened_tabs = open.map(entry => this.tabs.describe(entry));
     }
     if ([...Services.wm.getEnumerator("navigator:browser")].some(entry => !windows.has(entry) && isOpenedBy(entry, browser))) {
       report.popup = "A popup window opened. You cannot use it, but the user can.";
@@ -692,7 +756,7 @@ export class Pages {
     const { page: news, ...info } = await this.#operate(tab, ctx, async () => {
       const timer = setTimeout(() => endHang(browser), (seconds + 1) * 1000);
       try {
-        reply = await this.#ask(global, "script", { code, seconds, look: lookOf(ctx), sends: this.#maySend(global) }, seconds * 1000 + PAGE_TIMEOUT);
+        reply = await this.#ask(global, "script", { code, seconds, look: lookOf(ctx), allowed: this.#allowedOn(global) }, seconds * 1000 + PAGE_TIMEOUT);
         // Something secret may have come meanwhile, also into another page. Then the answer could hold it.
         await checkSecrets();
         if (!this.scripts.isAllowed(site)) {
@@ -732,31 +796,39 @@ export class Pages {
     }
   }
 
-  #maySend(global) {
+  /** The kinds of steps that need no question on this site. */
+  #allowedOn(global) {
     const uri = ownerOf(global);
-    return !!uri && this.sends.isAllowed(siteOf(uri));
+    return uri ? Object.keys(this.steps).filter(kind => this.steps[kind].isAllowed(siteOf(uri))) : [];
   }
 
   /** Follows the action into frames, and asks the user where that is needed. */
   async #send(target, name, data, ctx) {
     data = { ...data, look: lookOf(ctx) };
-    const ask = () => this.#ask(target, name, { ...data, sends: this.#maySend(target) });
+    const ask = () => this.#ask(target, name, { ...data, allowed: this.#allowedOn(target) });
     let value = await ask();
-    for (let hops = 0; (value.frame || value.consent) && hops < 12; hops++) {
-      if (value.consent) {
+    let isTyped = false;
+    for (let hops = 0; (value.frame || value.consent || value.rest) && hops < 12; hops++) {
+      if (value.rest) {
+        await sleep(value.wait);
+        isTyped ||= name === "type";
+        const [next, rest] = value.rest;
+        name = next;
+        data = { ...rest, look: data.look };
+      } else if (value.consent) {
         const uri = ownerOf(target);
-        const isSending = value.kind === "send" && !!uri;
+        const kind = uri && Object.hasOwn(this.steps, value.kind) ? value.kind : null;
+        const question = kind === "send" ? "confirmSend" : "confirmClick";
         const always = await this.sites.confirm(
           target.browsingContext.topChromeWindow,
           `${name} ${target.innerWindowId} ${value.consent} ${JSON.stringify({ ...data, look: undefined })}`,
-          this.text(isSending ? "confirmSend" : "confirmClick", String(value.consent).slice(0, 400), uri ? siteOf(uri) : "?"),
-          {
-            ...ctx, yes: "confirmClickYes", no: "confirmClickNo", title: "confirmClickTitle",
-            always: isSending ? "confirmSendAlways" : undefined,
-          }
-        );
+          this.text(question, String(value.consent).slice(0, 400), uri ? siteOf(uri) : "?"),
+          { ...ctx, title: `${question}Title`, yes: `${question}Yes`, no: `${question}No`, always: kind && ALWAYS[kind] }
+        ).catch(error => {
+          throw isTyped && error instanceof ToolError ? new ToolError(`${error.message} The text typed so far is in the field, but it was not sent.`) : error;
+        });
         if (always) {
-          this.sends.allow(siteOf(uri));
+          this.steps[kind].allow(siteOf(uri));
         }
         data = { ...data, agreed: value.consent };
       } else {
@@ -770,7 +842,7 @@ export class Pages {
       value = await ask();
     }
     this.#movePointer(target);
-    if (value.consent || value.frame) {
+    if (value.consent || value.frame || value.rest) {
       throw new ToolError("The page keeps changing this element. Look at it again.");
     }
     return value;
@@ -949,8 +1021,23 @@ function endHang(browser) {
   browser.webNavigation.maybeCancelContentJSExecution?.(Ci.nsIRemoteTab.NAVIGATE_URL, { uri });
 }
 
-const hasCrashed = tab => tab.hasAttribute("pending") ||
-  !!tab.linkedBrowser.browsingContext?.currentWindowGlobal?.documentURI.spec.startsWith("about:tabcrashed");
+/** Zen only loads an unloaded tab once it is in front. Until then, there is nothing to wait for. */
+const isResting = tab => tab.hasAttribute("pending") && !tab.selected;
+
+const shownIn = tab => tab.linkedPanel ? tab.linkedBrowser?.browsingContext?.currentWindowGlobal?.documentURI : null;
+
+const hasCrashed = tab => tab.hasAttribute("pending") || !!shownIn(tab)?.spec.startsWith("about:tabcrashed");
+
+/** Tells about the page that Zen shows instead of the one that Claude wanted. */
+function failureOf(tab) {
+  const uri = shownIn(tab);
+  if (!uri?.schemeIs("about") || uri.spec === "about:blank") {
+    return null;
+  }
+  return hasCrashed(tab)
+    ? "The page has crashed. Load it again with navigate."
+    : "The page could not be loaded. Zen shows an error page.";
+}
 
 /** The address that a tab goes to with back, forward or reload. */
 function nextIn(browser, to) {
@@ -980,13 +1067,22 @@ class Loads {
   #withoutPage = new WeakSet();
   #counts = new WeakMap();
 
+  /** Nothing else tells that a page will not arrive any more. */
+  #onCrash = event => {
+    if (event.isTopFrame) {
+      this.#loading.delete(event.originalTarget);
+    }
+  };
+
   constructor(win) {
     this.win = win;
     win.gBrowser.addTabsProgressListener(this);
+    win.gBrowser.addEventListener("oop-browser-crashed", this.#onCrash);
   }
 
   stop() {
     this.win.gBrowser.removeTabsProgressListener(this);
+    this.win.gBrowser.removeEventListener("oop-browser-crashed", this.#onCrash);
   }
 
   /** Changes whenever this tab goes on to another page. Other tabs may load at the same time. */
@@ -1038,6 +1134,8 @@ class Loads {
     }
   }
 }
+
+const documentIn = tab => tab.linkedBrowser?.browsingContext?.currentWindowGlobal?.innerWindowId;
 
 /** How the pointer looks. The page's process gets no other name, because that could tell what the user works on. */
 const lookOf = ({ agent }) => ({ label: `Claude${agent?.number > 1 ? ` ${agent.number}` : ""}`, color: agent?.color ?? "#d97757" });

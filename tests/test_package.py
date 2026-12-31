@@ -36,6 +36,12 @@ class PackageTests(unittest.TestCase):
     def test_changelog(self):
         self.assertIn(f"\n## {zen_mcp.VERSION}\n", self.read("CHANGELOG.md"))
 
+    def test_github_runs_every_test(self):
+        parts = re.findall(r"^ +- (test_.+)$", self.read(".github/workflows/tests.yml"), re.MULTILINE)
+        for path in (ROOT / "tests").glob("test_*.py"):
+            runs = [part for part in parts if any(word in path.stem for word in part.split())]
+            self.assertEqual(len(runs), 1, path.name)
+
     def test_no_duration_depends_on_the_clock(self):
         """Somebody can set the clock of the computer back. Only triggers end at a time of day."""
         for path in (ROOT / "extension/modules").glob("*.mjs"):

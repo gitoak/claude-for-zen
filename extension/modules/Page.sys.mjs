@@ -4,7 +4,9 @@
  */
 import { setTimeout, clearTimeout } from "resource://gre/modules/Timer.sys.mjs";
 import { Cursor } from "./Cursor.sys.mjs";
-import { SECRET_MESSAGE, consequenceIn, contentOf, forgetLabels, isSecret, labelsOf, markSecret, redact, sends } from "./Secrets.sys.mjs";
+import {
+  SECRET_MESSAGE, consequenceIn, contentOf, forgetLabels, isMessageName, isSearchName, isSecret, isYes, labelsOf, markSecret, redact, stepsOf,
+} from "./Secrets.sys.mjs";
 
 const MAX_NAME = 120;
 const MAX_VALUE = 200;
@@ -45,6 +47,8 @@ const REGION_ROLES = new Set([
 const SKIPPED_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK"]);
 /** Their inner parts belong to Gecko. Those of a password field hold the password as text. */
 const NATIVE_FIELDS = new Set(["INPUT", "TEXTAREA", "SELECT", "VIDEO", "AUDIO", "IMG"]);
+/** Elements that can be disabled or required. */
+const FIELD_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "BUTTON", "OPTION", "OPTGROUP", "FIELDSET"]);
 const CLICK_TARGETS = ["button", "a", "summary", "select", "[onclick]", "input:is([type=button], [type=submit], [type=reset])",
   "input:is([type=image], [type=checkbox], [type=radio])", "[role^=menuitem]",
   ...["button", "link", "option", "tab", "switch", "checkbox", "radio", "treeitem"].map(role => `[role=${role}]`)].join(", ");
@@ -52,8 +56,28 @@ const CLICK_TARGETS = ["button", "a", "summary", "select", "[onclick]", "input:i
 const MAX_BUTTON_TEXT = 60;
 /** Links are often headlines. Only short ones can be a button in disguise. */
 const MAX_LINK_TEXT = 40;
-/** How far around a text field its button for sending can be. */
-const COMPOSER_LEVELS = 6;
+/** A row of a list with some buttons in it. What holds more text is no button of its own. */
+const MAX_ROW = 500;
+/** An entry of a menu is one button, whatever is in it. */
+const MENU_ITEM = "[role^=menuitem]";
+/** Buttons in their own right, also inside of something else that can be clicked. */
+const CONTROLS = ["button, input, select, summary", MENU_ITEM,
+  ...["button", "option", "tab", "switch", "checkbox", "radio", "treeitem"].map(role => `[role=${role}]`)].join(", ");
+/** What only chooses something. A switch works at once, so it is none of them. */
+const CHOICES = "input:is([type=checkbox], [type=radio]):not([role=switch]), [role=checkbox], [role=radio], [role=tab], [role=treeitem]";
+const DIALOGS = "dialog, [role=dialog], [role=alertdialog]";
+/** Longer dialogs are more than a question that a button can answer. */
+const MAX_QUESTION = 300;
+/** How much the user gets to read of what they are asked about. */
+const MAX_REASON = 400;
+/** How far around a text field its button for sending can be, and how many elements are looked at, in all and in each part. */
+const COMPOSER_LEVELS = 10;
+const MAX_COMPOSER = 1500;
+const MAX_PART = 300;
+/** Next to a field that lies directly in the page, the rest of the page has nothing to do with it. */
+const NEAR = 3;
+/** Many chats show their button for sending only when there is some text. They get this long before Enter is pressed. */
+const SHOW_BUTTON = 300;
 /** Events that a script can send by itself to press something. */
 const PRESS_EVENTS = [
   "click", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "submit",
@@ -67,10 +91,14 @@ const GUARD_OPTIONS = { capture: true, wantUntrusted: true };
 /** For this long after a real click, what the page does counts as its answer to that click. Shorter while a script runs. */
 const REACTION_TIME = 10000;
 const REACTION_TIME_IN_SCRIPT = 1000;
+/** How often a page may do by itself what the user has agreed to. Some check a form first, and then send it again. */
+const MAX_ANSWERS = 2;
 const TAINTED =
   "A script of yours has run on this page, and now there is a password or code on it. Load the page again with navigate, then go on without a script.";
 const MAX_LOGS = 100;
 const QUIET_TIME = 60;
+/** Some pages arrive bit by bit and never end. This long after their start, they are used as they are. */
+const MAX_PARSE = 6000;
 const MAX_SETTLE = 2000;
 const KEY_NAMES = {
   enter: "Enter", return: "Enter", esc: "Escape", escape: "Escape", tab: "Tab", space: " ",
@@ -90,9 +118,9 @@ const LOCKED_FIELD = "This field cannot be changed.";
 
 /** Thrown before something that the user has to agree to. */
 class ConsentNeeded extends Error {
-  /** `kind` is "send" for buttons that send or publish something, and "press" for all others. */
+  /** `kind` is "send" or "delete" for steps that the user can allow for the whole site, and "press" for all others. */
   constructor({ label, kind }) {
-    super(`This would press ${JSON.stringify(label)}. Use click for that button, so that the user can decide.`);
+    super(`This would press ${JSON.stringify(label)}. Do that as a step of its own, with click or key, so that the user can decide.`);
     Object.assign(this, { label, kind });
   }
 }
@@ -145,10 +173,14 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   #known = new Set();
   /** Whether this request has already done something. Then it cannot simply be started again. */
   #hasActed = false;
+  /** Fields for messages, with their names. */
+  #messageFields = new WeakMap();
+  /** When Claude last changed the text of a field. */
+  #typedAt = -Infinity;
   /** What the user has agreed to. Used up by the first button that it is needed for. */
   #agreed = null;
-  /** Whether the user has allowed Claude to send things on this site. */
-  #maySend = false;
+  /** The kinds of steps that the user has allowed on this site, see ConsentNeeded. */
+  #allowed = [];
   #cursor = new Cursor();
   /** Name and colour for the pointer, as given with the request. */
   #look = {};
@@ -166,15 +198,22 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   #isActing = false;
   /** When the user last clicked or pressed a key here. */
   #lastReal = -Infinity;
+  /** What the user has agreed to last: the label, kind and element, when that was, and how often the page did it since then. */
+  #lastAgreed = null;
+  #isGone = false;
 
   async receiveMessage(message) {
     const reply = await this.#answer(message);
+    if (this.#isGone) {
+      return reply; // The page was left or closed meanwhile, so nobody gets this.
+    }
     const { title } = this.document;
     const isSecretTitle = title && (hide(title) !== title || (this.#guard && this.#sawSecret));
     return isSecretTitle ? { ...reply, secretTitle: title.trim() } : reply;
   }
 
   didDestroy() {
+    this.#isGone = true;
     this.#cursor.stop();
     if (this.#guard) {
       GUARDED_EVENTS.forEach(type => this.#outside.removeEventListener(type, this.#guard, GUARD_OPTIONS));
@@ -189,7 +228,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       this.#hasActed = false;
       this.#agreed = data?.agreed ?? null;
       this.#look = data?.look ?? this.#look;
-      this.#maySend = data?.sends ?? this.#maySend;
+      this.#allowed = data?.allowed ?? this.#allowed;
       // A script could have left something behind that notes what the user types.
       if (this.#guard && this.#hasSecret()) {
         this.#close();
@@ -257,17 +296,19 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (this.document.nodePrincipal.originNoSuffix !== PDF_VIEWER) {
       return null;
     }
-    const app = this.#win.wrappedJSObject.PDFViewerApplication;
-    for (const end = ChromeUtils.now() + PDF_TIME; !app?.pdfDocument && ChromeUtils.now() < end; ) {
+    // The viewer itself takes a moment to start.
+    const find = () => this.#win.wrappedJSObject.PDFViewerApplication?.pdfDocument;
+    for (const end = ChromeUtils.now() + PDF_TIME; !find() && ChromeUtils.now() < end; ) {
       await sleep(100);
     }
-    if (!app?.pdfDocument) {
+    const pdf = find();
+    if (!pdf) {
       throw new PageError("The PDF is not loaded yet, or Zen cannot read it. Try again.");
     }
     const pages = [];
-    const count = app.pdfDocument.numPages;
+    const count = pdf.numPages;
     for (let number = 1; number <= Math.min(count, MAX_PDF_PAGES); number++) {
-      const page = Cu.waiveXrays(await app.pdfDocument.getPage(number));
+      const page = Cu.waiveXrays(await pdf.getPage(number));
       const content = Cu.waiveXrays(await page.getTextContent());
       const text = Array.from(content.items, item => (item.str ?? "") + (item.hasEOL ? "\n" : "")).join("");
       pages.push(`Page ${number} of ${count}\n${text}`);
@@ -279,16 +320,9 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   }
 
   /** All secret fields, also those inside of components. */
-  #secretFields(root = this.document, found = []) {
-    for (const element of root.querySelectorAll("*")) {
-      if (element.openOrClosedShadowRoot && !NATIVE_FIELDS.has(element.tagName)) {
-        this.#secretFields(element.openOrClosedShadowRoot, found);
-      }
-      if (element.matches(FIELDS) && isSecret(element)) {
-        found.push(element);
-      }
-    }
-    return found;
+  #secretFields() {
+    const components = this.document.getConnectedShadowRoots().filter(root => !root.isUAWidget());
+    return [this.document, ...components].flatMap(root => [...root.querySelectorAll(FIELDS)].filter(isSecret));
   }
 
   #rememberSecrets() {
@@ -335,68 +369,84 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   }
 
   /** Children as rendered, including shadow trees and slotted content. */
-  #children(element) {
-    if (element.localName === "slot") {
+  #children(element, tag) {
+    if (tag === "SLOT") {
       const assigned = element.assignedNodes({ flatten: true });
       return assigned.length ? assigned : element.childNodes;
     }
     return (element.openOrClosedShadowRoot ?? element).childNodes;
   }
 
-  /** Returns a flat list of strings, "\n" for a block boundary, and nodes. */
-  #walk(node, state) {
+  /** Adds what a node shows to a flat list of strings, "\n" for a block boundary, and nodes. */
+  #walk(node, state, parts = []) {
     if (node.nodeType === 3) {
-      return [node.data];
+      parts.push(node.data);
     }
-    if (node.nodeType !== 1 || SKIPPED_TAGS.has(node.tagName) || state.budget-- <= 0) {
-      return [];
+    const tag = node.nodeType === 1 ? tagOf(node) : null;
+    if (!tag || SKIPPED_TAGS.has(tag) || state.budget-- <= 0) {
+      return parts;
     }
-    if (node.tagName === "BR") {
-      return ["\n"];
+    if (tag === "BR") {
+      parts.push("\n");
+      return parts;
     }
     const style = this.#win.getComputedStyle(node);
-    if (!style || style.display === "none" || node.getAttribute("aria-hidden") === "true") {
-      return [];
+    const display = style?.display;
+    if (!style || display === "none" || node.getAttribute("aria-hidden") === "true") {
+      return parts;
     }
-    const role = this.#role(node, style);
+    const role = this.#role(node, tag, style);
     const hidden = style.visibility !== "visible";
     const frame = frameOf(node);
     if (role === "iframe" || frame) {
-      return hidden || !frame ? [] : [{ line: this.#line(node, "iframe", state, ""), frame }];
+      if (frame && !hidden) {
+        parts.push({ line: this.#line(node, { role: "iframe", name: this.#name(node, ""), ref: this.#ref(node, state.doc) }), frame });
+      }
+      return parts;
     }
-    const { control } = node.localName === "label" ? node : {};
-    let parts = NATIVE_FIELDS.has(node.tagName) || isSecret(node)
-      ? []
-      : [...this.#children(node)].flatMap(child => this.#walk(child, state));
-    if (control && isRendered(control)) {
-      parts = parts.filter(part => typeof part !== "string"); // The field itself shows this text.
+    const isBlock = (hidden || !role) && !display.startsWith("inline") && display !== "contents";
+    if (isBlock) {
+      parts.push("\n");
     }
-    const visibleParts = hidden ? parts.filter(part => typeof part !== "string") : parts;
-    if (hidden || !role) {
-      const inline = style.display.startsWith("inline") || style.display === "contents";
-      return inline ? visibleParts : ["\n", ...visibleParts, "\n"];
+    const own = hidden || role || tag === "LABEL" ? [] : parts;
+    if (!NATIVE_FIELDS.has(tag) && !isSecret(node)) {
+      for (const child of this.#children(node, tag)) {
+        this.#walk(child, state, own);
+      }
     }
-    return [this.#node(node, role, visibleParts, state)];
+    if (own !== parts) {
+      // A field shows the text of its label itself.
+      const isSilent = hidden || (tag === "LABEL" && node.control && isRendered(node.control));
+      const shown = isSilent ? own.filter(part => typeof part !== "string") : own;
+      if (role && !hidden) {
+        parts.push(this.#node(node, role, shown, state));
+      } else {
+        shown.forEach(part => parts.push(part));
+      }
+    }
+    if (isBlock) {
+      parts.push("\n");
+    }
+    return parts;
   }
 
   #node(element, role, parts, state) {
     const interactive = INTERACTIVE_ROLES.has(role);
     const kids = this.#toNodes(parts);
     const onlyText = kids.every(kid => !kid.isElement);
-    let content = "";
-    if (interactive || onlyText) {
-      content = squash(this.#plainText(parts));
-    }
+    const content = interactive || onlyText ? squash(this.#plainText(parts)) : "";
     const keepKids = interactive ? this.#hasInteractive(kids) : !onlyText;
+    const name = this.#name(element, content, interactive || (onlyText && !content));
+    const hasRef = interactive || (REGION_ROLES.has(role) && (name || role !== "list"));
+    const ref = hasRef ? this.#ref(element, state.doc) : null;
+    const describe = () => this.#line(element, { role, name, ref });
     return {
-      line: this.#line(element, role, state, content),
-      role,
-      name: this.#name(element, content),
-      ref: this.#refOf.get(element),
+      role, name, ref, interactive, parts,
       isElement: true,
-      interactive,
       kids: keepKids ? kids : [],
-      parts,
+      get line() {
+        return describe(); // Takes time, and a search only needs the lines that fit.
+      },
     };
   }
 
@@ -434,19 +484,19 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     return nodes;
   }
 
-  #role(element, style) {
+  #role(element, tag, style) {
     const explicit = element.getAttribute("role")?.trim().split(/\s+/)[0].toLowerCase();
     if (/^[a-z]{1,30}$/.test(explicit ?? "") && !["presentation", "none", "generic"].includes(explicit)) {
       return explicit;
     }
-    if (element.tagName === "INPUT") {
+    if (tag === "INPUT") {
       return element.type === "hidden" ? null : INPUT_ROLES[element.type] ?? "textbox";
     }
-    if (element.tagName === "A") {
-      return element.hasAttribute("href") ? "link" : null;
+    if (tag === "A" ? element.hasAttribute("href") : tag === "a" && element.href?.baseVal) { // The second is SVG.
+      return "link";
     }
-    if (TAG_ROLES[element.tagName]) {
-      return TAG_ROLES[element.tagName];
+    if (TAG_ROLES[tag]) {
+      return TAG_ROLES[tag];
     }
     if (element.isContentEditable && !element.parentElement?.isContentEditable) {
       return "textbox";
@@ -454,7 +504,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     // Many pages make plain elements clickable. The pointer cursor gives them away.
     const pointer = style.cursor === "pointer" &&
       (!element.parentElement || this.#win.getComputedStyle(element.parentElement).cursor !== "pointer");
-    if (element.localName === "label") {
+    if (tag === "LABEL") {
       // Many pages switch the real checkbox off and show only its label.
       return element.control && !isRendered(element.control) ? "clickable" : null;
     }
@@ -464,14 +514,13 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     return element.hasAttribute("aria-label") ? "region" : null;
   }
 
-  #line(element, role, state, content) {
-    const words = [role === "heading" ? `heading ${/^H(\d)$/.exec(element.tagName)?.[1] ?? (Number(element.ariaLevel) || "")}`.trim() : role];
-    const name = shorten(this.#name(element, content), MAX_NAME);
+  #line(element, { role, name, ref }) {
+    const words = [role === "heading" ? `heading ${/^H(\d)$/.exec(tagOf(element))?.[1] ?? (Number(element.ariaLevel) || "")}`.trim() : role];
     if (name) {
-      words.push(JSON.stringify(name));
+      words.push(JSON.stringify(shorten(name, MAX_NAME)));
     }
-    if (INTERACTIVE_ROLES.has(role) || (REGION_ROLES.has(role) && (name || role !== "list"))) {
-      words.push(`[${this.#ref(element, state.doc)}]`);
+    if (ref) {
+      words.push(`[${ref}]`);
     }
     if (role === "link" && element.href) {
       words.push(...this.#destination(element));
@@ -491,7 +540,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     return samePage ? [] : [`→ ${shorten(site + uri.filePath, MAX_NAME)}${uri.query ? "?…" : ""}`];
   }
 
-  #name(element, content) {
+  #name(element, content, canBePicture = true) {
     const labelled = element.getAttribute("aria-labelledby");
     if (labelled) {
       const root = element.getRootNode();
@@ -511,13 +560,14 @@ export class ZenBridgePageChild extends JSWindowActorChild {
         return text;
       }
     }
-    if (element.tagName === "INPUT" && ["submit", "reset", "button"].includes(element.type)) {
+    const tag = tagOf(element);
+    if (tag === "INPUT" && ["submit", "reset", "button"].includes(element.type)) {
       return element.value || element.type;
     }
-    const own = element.tagName === "TEXTAREA" || element.isContentEditable ? "" : content;
+    const own = tag === "TEXTAREA" || element.isContentEditable ? "" : content;
     return own || squash(element.getAttribute("placeholder") || element.getAttribute("title") ||
-      this.#pictureName(element) ||
-      (["INPUT", "SELECT", "TEXTAREA", "IFRAME"].includes(element.tagName) ? element.name ?? "" : ""));
+      (canBePicture && this.#pictureName(element)) ||
+      (["INPUT", "SELECT", "TEXTAREA", "IFRAME"].includes(tag) ? element.name ?? "" : ""));
   }
 
   /** Many buttons only hold a picture. */
@@ -529,18 +579,19 @@ export class ZenBridgePageChild extends JSWindowActorChild {
 
   #states(element) {
     const states = [];
+    const tag = tagOf(element);
     const value = text => states.push(`value=${JSON.stringify(shorten(squash(text), MAX_VALUE))}`);
     if (isSecret(element)) {
       rememberSecret(element); // Also finds fields inside of components
       states.push("secret", contentOf(element) ? "filled" : "empty");
-    } else if (element.tagName === "SELECT") {
+    } else if (tag === "SELECT") {
       value([...element.selectedOptions].map(option => option.label).join(", "));
       if (element.options.length <= 20) {
         states.push(`options=${JSON.stringify([...element.options].map(option => squash(option.label)))}`);
       }
-    } else if (["checkbox", "radio"].includes((element.control ?? element).type)) {
+    } else if (["INPUT", "LABEL"].includes(tag) && ["checkbox", "radio"].includes((element.control ?? element).type)) {
       states.push((element.control ?? element).checked ? "checked" : "not checked");
-    } else if (["INPUT", "TEXTAREA"].includes(element.tagName) &&
+    } else if (["INPUT", "TEXTAREA"].includes(tag) &&
         !["submit", "reset", "button", "image", "file"].includes(element.type)) {
       if (element.value) {
         value(element.value);
@@ -548,16 +599,19 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     } else if (element.isContentEditable && element.innerText) {
       value(element.innerText);
     }
+    const names = element.getAttributeNames();
     for (const attribute of ["checked", "expanded", "selected", "pressed", "current"]) {
-      const state = element.getAttribute(`aria-${attribute}`);
-      if (/^[a-z]{1,20}$/.test(state ?? "") && !(state === "false" && attribute === "current")) {
+      const state = names.includes(`aria-${attribute}`) ? element.getAttribute(`aria-${attribute}`) : "";
+      if (/^[a-z]{1,20}$/.test(state) && !(state === "false" && attribute === "current")) {
         states.push(`${attribute}=${state}`);
       }
     }
-    if (element.disabled || element.getAttribute("aria-disabled") === "true") {
+    // Asking an element for something that its kind does not have is slow.
+    const isField = FIELD_TAGS.has(tag);
+    if ((isField && element.disabled) || element.getAttribute("aria-disabled") === "true") {
       states.push("disabled");
     }
-    if (element.required) {
+    if (isField && element.required) {
       states.push("required");
     }
     return states;
@@ -625,7 +679,8 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   /** Waits until the page has reacted: no changes for a moment and no new requests under way. */
   async #settle() {
     if (this.document.readyState === "loading") {
-      await new Promise(resolve => this.document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+      const parsed = new Promise(resolve => this.document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+      await Promise.race([parsed, sleep(Math.max(0, MAX_PARSE - this.#win.performance.now()))]);
     }
     const end = ChromeUtils.now() + MAX_SETTLE;
     let last = ChromeUtils.now();
@@ -638,7 +693,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       await new Promise(resolve => setTimeout(resolve, 15));
     }
     observer.disconnect();
-    return { state: this.document.readyState };
+    return { stopped: this.#takeStopped() };
   }
 
   /** Waits for all given conditions. Returns { met } and, for a change, the new text. */
@@ -675,8 +730,11 @@ export class ZenBridgePageChild extends JSWindowActorChild {
   #nextChange(time) {
     return new Promise(resolve => {
       const done = () => {
-        observer.disconnect();
         clearTimeout(timer);
+        if (Cu.isDeadWrapper(observer)) {
+          return; // The page is gone, and so is the question about it.
+        }
+        observer.disconnect();
         setTimeout(resolve, 30); // Collects changes that come together.
       };
       const observer = this.#changes(done);
@@ -710,7 +768,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
         } else if (isSecret(node) && contentOf(node)) {
           add(boxes, node.getBoundingClientRect());
         }
-        if (node.openOrClosedShadowRoot && !NATIVE_FIELDS.has(node.tagName)) {
+        if (node.openOrClosedShadowRoot && !NATIVE_FIELDS.has(tagOf(node))) {
           search(node.openOrClosedShadowRoot);
         }
       }
@@ -770,6 +828,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       throw new PageError("The element has no visible size.");
     }
     let cover = null;
+    let inside = null;
     for (const box of boxes) {
       const left = Math.max(box.left, 0);
       const top = Math.max(box.top, 0);
@@ -782,17 +841,28 @@ export class ZenBridgePageChild extends JSWindowActorChild {
         const x = left + (right - left) * fx;
         const y = top + (bottom - top) * fy;
         const hit = this.#hit(x, y);
-        if (hit && (contains(element, hit) || contains(hit, element) ||
-            labelsOf(element).some(label => contains(label, hit)))) {
+        if (!hit || !(contains(element, hit) || contains(hit, element) || labelsOf(element).some(label => contains(label, hit)))) {
+          cover = hit;
+        } else if (this.#isOnAnother(hit, element)) {
+          inside ??= { x, y };
+        } else {
           return { x, y };
         }
-        cover = hit;
       }
+    }
+    if (inside) {
+      return inside;
     }
     if (!cover) {
       throw new PageError("The element is outside the visible area.");
     }
     throw new PageError(`The element is covered by ${quote(cover.localName + (cover.id ? `#${cover.id}` : ""))}. Close or move that first.`);
+  }
+
+  /** Whether a click there would press another button than this one, for example Delete in a row of a list. */
+  #isOnAnother(hit, element) {
+    const inner = innerButton(hit, element);
+    return !!inner && !!this.#ownText(element) && (inner.matches(CONTROLS) || this.#stepsAt(inner).length > 0);
   }
 
   /** Resolves a ref or a point. A point inside a frame is passed back to the parent process. */
@@ -848,7 +918,11 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       }
       this.#useConsent(element);
       this.#showCursor(target, true);
-      return { open: String(link.href.baseVal ?? link.href) }; // Zen opens the link itself, so the page gets no paste.
+      const address = URL.parse(link.href.baseVal ?? link.href, link.baseURI);
+      if (!address) {
+        throw new PageError("This link has no valid address.");
+      }
+      return { open: address.href }; // Zen opens the link itself, so the page gets no paste.
     }
     // The user agrees to one click, not to several.
     const count = this.#useConsent(element) ? 1 : data.count ?? 1;
@@ -903,8 +977,13 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     return found;
   }
 
-  /** What the user has to agree to before this element is pressed, or null. */
-  #consequencesOf(element, more = []) {
+  /** What the user has to agree to before this element is pressed, or null. `more` are the names of chosen options. */
+  #consequencesOf(element, more) {
+    return this.#stepsAt(element, more).find(({ kind }) => !this.#allowed.includes(kind)) ?? null;
+  }
+
+  /** All that pressing this element can do, also what the user has allowed for the whole site. */
+  #stepsAt(element, more = []) {
     const isButton = entry => entry.matches(CLICK_TARGETS);
     const isPointer = entry => !!entry && this.#win.getComputedStyle(entry)?.cursor === "pointer";
     let chain = this.#activated(element);
@@ -918,40 +997,132 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     // If there is nothing like that, look at everything around the point.
     const first = chain.findIndex(entry => isButton(entry) || isPointer(entry));
     const buttons = first < 0 ? chain : chain.filter((entry, i) => i <= first || isButton(entry) || isPointer(entry));
-    const texts = [...more];
-    const names = [];
+    // Choosing something does nothing yet.
+    const isChoice = !!buttons.find(isButton)?.matches(CHOICES);
+    const texts = more.map(text => squash(text ?? ""));
+    const stepsIn = (label, max) => stepsOf(label, max).map(kind => ({ label, kind }));
+    const steps = texts.flatMap(label => stepsIn(label)).filter(({ kind }) => kind === "delete");
+    let question = "";
     for (const entry of buttons) {
-      const isLink = entry.closest(CLICK_TARGETS)?.matches("a:not([role=button])");
+      const target = entry.closest(CLICK_TARGETS);
       const content = entry.localName === "select" ? "" : squash(entry.innerText || entry.textContent || "");
-      if (content.length <= (isLink ? MAX_LINK_TEXT : isButton(entry) ? Infinity : MAX_BUTTON_TEXT)) {
-        const parts = [...entry.querySelectorAll("img[alt], [aria-label], [title], svg title")].slice(0, 20);
-        const own = [content.slice(0, MAX_BUTTON), this.#name(entry, content), ...[entry, ...parts].flatMap(part =>
-          [part.localName === "title" ? part.textContent : "", ...["aria-label", "title", "alt", "value"].map(name => part.getAttribute(name))])];
-        texts.push(...own);
-        if (isButton(entry) && !isLink && entry.localName !== "select" && !isSearch(entry.form)) {
-          names.push(...own);
+      if (content.length <= (target?.matches(LINKS) ? MAX_LINK_TEXT : isButton(entry) ? Infinity : MAX_BUTTON_TEXT)) {
+        texts.push(...this.#labelsOf(entry, content));
+        if (!hasAddress(target) && entry.localName !== "select" && !isChoice) {
+          const names = isButton(entry) || isPointer(entry) ? this.#ownLabelsOf(entry, content) : entry === buttons[0] ? [content] : [];
+          const inSearch = isSearch(entry.form ?? entry.closest("form"));
+          steps.push(...names.flatMap(label => stepsIn(label)).filter(({ kind }) => kind !== "send" || !inSearch));
+          question ||= names.some(isYes) ? this.#questionAround(element) : "";
         }
       }
     }
-    const labels = texts.map(text => squash(text ?? "")).flatMap(text => {
+    const labels = [...texts, question].map(text => squash(text ?? "")).flatMap(text => {
       const reason = consequenceIn(text);
-      return !reason ? [] : text.length > MAX_NAME ? `${text.slice(0, MAX_NAME)}… ${reason}` : text;
+      return !reason ? [] : text.length > MAX_QUESTION ? `${text.slice(0, MAX_NAME)}… ${reason}` : text;
     });
-    if (labels.length) {
-      return { label: [...new Set(labels)].slice(0, 3).join(" / "), kind: "press" };
-    }
-    const label = !this.#maySend && names.map(text => squash(text ?? "")).find(sends);
-    return label ? { label, kind: "send" } : null;
+    const all = shorten([...new Set(labels)].slice(0, 3).join(" / "), MAX_REASON);
+    return [...(all ? [{ label: all, kind: "press" }] : []), ...steps, ...stepsIn(question, MAX_QUESTION)];
+  }
+
+  /** What a dialog asks. Its "Yes" or "OK" says nothing by itself. */
+  #questionAround(element) {
+    const dialog = this.#activated(element).find(entry => entry.matches(DIALOGS));
+    const text = dialog ? squash(dialog.innerText) : "";
+    return text.length <= MAX_QUESTION ? text : "";
   }
 
   /** Stops if the user has to agree first. Returns true if this uses up their agreement. */
   #useConsent(element, more) {
-    const reason = this.#consequencesOf(element, more);
+    return this.#agreeTo(this.#consequencesOf(element, more), element);
+  }
+
+  #agreeTo(reason, element) {
     if (reason && reason.label !== this.#agreed) {
       throw new ConsentNeeded(reason);
     }
-    this.#agreed = reason ? null : this.#agreed;
+    if (reason) {
+      this.#agreed = null;
+      this.#lastAgreed = { ...reason, element, time: ChromeUtils.now(), seen: {} };
+    }
     return !!reason;
+  }
+
+  /**
+   * Whether the user has just agreed to this, so that the page may do it in answer. It can press the same button, or
+   * send a form after a yes to something big. A yes to deleting something is none to paying, and it is for once.
+   */
+  #isAgreed({ type, submitter }, button, { label }) {
+    const agreed = this.#lastAgreed;
+    const isSame = agreed && (agreed.label === label || contains(button, agreed.element) ||
+      (agreed.kind === "press" && type === "submit" && !submitter));
+    if (!isSame || ChromeUtils.now() - agreed.time >= REACTION_TIME) {
+      return false;
+    }
+    agreed.seen[type] = (agreed.seen[type] ?? 0) + 1;
+    return agreed.seen[type] <= MAX_ANSWERS;
+  }
+
+  /** What a button says, without the buttons inside of it. A row of a list can hold some, and be clickable as a whole. */
+  #ownLabelsOf(entry, content) {
+    const text = this.#ownText(entry, content);
+    const buttons = buttonsIn(entry);
+    // What has no text of its own around a single button belongs to that.
+    const isOne = !text && entry.querySelectorAll(buttons).length < 2;
+    const labels = isOne ? this.#labelsOf(entry, content) : this.#labelsOf(entry, text, part => !innerButton(part, entry, buttons));
+    return labels.map(label => squash(label ?? ""));
+  }
+
+  #ownText(entry, content = squash(entry.innerText ?? "")) {
+    const inner = content.length > MAX_ROW ? [] : [...entry.querySelectorAll(buttonsIn(entry))];
+    return inner.reduce((text, button) => text.replace(squash(button.innerText ?? ""), ""), content).trim();
+  }
+
+  /** All that a button says. If it only shows an icon, the technical name of that often tells what it does. */
+  #labelsOf(entry, content, isPart = () => true) {
+    const parts = [...entry.querySelectorAll("img[alt], [aria-label], [title], svg title")].filter(isPart).slice(0, 20);
+    const labels = [content.slice(0, MAX_BUTTON), this.#name(entry, content, false), ...[entry, ...parts].flatMap(part =>
+      [part.localName === "title" ? part.textContent : "", ...["aria-label", "title", "alt", "value"].map(name => part.getAttribute(name))])];
+    return labels.some(text => squash(text ?? "")) ? labels : [iconIn(entry, isPart)];
+  }
+
+  /**
+   * What Enter does in this field: the button it stands for, whether it sends the text, and what the user has to agree
+   * to. In a chat, only a button next to the field shows that. Some, such as Discord, have none, but the field has a name.
+   */
+  #enterIn(field) {
+    const own = this.#pressedBy("Enter", field);
+    if (!this.#canHoldMessage(field)) {
+      return { button: own, isSending: false, reason: own && this.#consequencesOf(own) };
+    }
+    const button = own && this.#consequencesOf(own) ? own : this.#sendButtonFor(field);
+    const name = this.#messageName(field);
+    const isSending = !!(button || name);
+    const label = `Enter (${shorten(name ?? this.#namesOf(field)[0] ?? "", 60)})`;
+    return {
+      button: button ?? own,
+      isSending,
+      reason: (button && this.#consequencesOf(button)) ?? (isSending && !this.#allowed.includes("send") ? { label, kind: "send" } : null),
+    };
+  }
+
+  /** The name of a field for messages. Some editors only show it as long as there is no text, so it is kept. */
+  #messageName(field) {
+    const name = this.#namesOf(field).find(isMessageName) ?? this.#messageFields.get(field);
+    this.#messageFields.set(field, name);
+    return name;
+  }
+
+  /** Searches send nothing to anybody. */
+  #canHoldMessage(field) {
+    return isEditable(field) && field.type !== "search" && !field.closest("[role=search]") && !isSearch(field.closest("form")) &&
+      !this.#namesOf(field).some(isSearchName);
+  }
+
+  /** Editors often keep the name of the field in their first, empty paragraph. */
+  #namesOf(field) {
+    const hints = [field, field.firstElementChild].flatMap(entry =>
+      ["aria-placeholder", "data-placeholder", "placeholder"].map(name => entry?.getAttribute(name)));
+    return [this.#name(field, ""), ...hints].map(name => squash(name ?? "")).filter(Boolean);
   }
 
   /** What a key sets off: a button by itself, or with Enter in a field the form's default button. */
@@ -969,22 +1140,81 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     return this.#defaultButton(field.form);
   }
 
-  /** In chats, Enter sends the text, although nothing shows that but a button next to the field. */
+  /** In chats, Enter sends the text, although nothing shows that but a button near the field. Looks from the field outwards. */
   #sendButtonFor(field) {
-    if (!isEditable(field) || field.closest("[role=search]") || field.type === "search") {
-      return null;
-    }
-    let area = field;
-    for (let i = 0; i < COMPOSER_LEVELS && above(area) && above(area) !== this.document.body; i++) {
-      area = above(area);
-      const buttons = [...(area.querySelectorAll?.(KEY_BUTTONS + ", [role=button]") ?? [])].slice(0, 50);
-      const button = buttons.find(entry => entry.checkVisibility() && !isSearch(entry.form) &&
-        [entry.innerText, entry.getAttribute("aria-label"), entry.title, entry.value].some(text => text && sends(text)));
-      if (button) {
-        return button;
+    const form = field.closest("form");
+    let budget = MAX_COMPOSER;
+    let part;
+    const search = entry => {
+      budget--;
+      if (part-- <= 0 || SKIPPED_TAGS.has(tagOf(entry))) {
+        return null;
       }
+      if (this.#isSendButton(entry, form)) {
+        return entry;
+      }
+      const isClosed = NATIVE_FIELDS.has(tagOf(entry)) || entry.localName === "svg";
+      return isClosed ? null : searchFrom(entry.openOrClosedShadowRoot?.firstElementChild) ?? searchFrom(entry.firstElementChild);
+    };
+    const searchFrom = first => {
+      for (let entry = first; entry && part > 0; entry = entry.nextElementSibling) {
+        const found = search(entry);
+        if (found) {
+          return found;
+        }
+      }
+      return null;
+    };
+    const searchBeside = (first, step, max) => {
+      for (let entry = first; entry && max > 0 && budget > 0; entry = entry[step]) {
+        if (!SKIPPED_TAGS.has(tagOf(entry)) && entry.localName !== "br") {
+          max--;
+          part = MAX_PART;
+          const found = search(entry);
+          if (found) {
+            return found;
+          }
+        }
+      }
+      return null;
+    };
+    let area = field;
+    for (let i = 0; i < COMPOSER_LEVELS && area !== this.document.body && above(area); i++) {
+      const outer = above(area);
+      const max = outer === this.document.body ? NEAR : Infinity;
+      // The root of a component has nothing beside it, but its host can have more children.
+      const found = area.nodeType === 1
+        ? searchBeside(area.nextElementSibling, "nextElementSibling", max) ?? searchBeside(area.previousElementSibling, "previousElementSibling", max)
+        : searchBeside(outer.firstElementChild, "nextElementSibling", max);
+      if (found) {
+        return found;
+      }
+      area = outer;
     }
     return null;
+  }
+
+  #isSendButton(entry, form) {
+    const isButton = entry.matches(`${KEY_BUTTONS}, [role=button]`);
+    if (!isButton && !entry.matches("a, [onclick]") && this.#win.getComputedStyle(entry).cursor !== "pointer") {
+      return false;
+    }
+    const owner = entry.form ?? entry.closest("form");
+    if (hasAddress(entry.closest(LINKS)) || (owner && (owner !== form || isSearch(owner)))) {
+      return false;
+    }
+    // innerText leaves out what is hidden, but is slow, because Zen first has to lay out the page.
+    const all = entry.textContent;
+    if (!isButton && all.length > MAX_BUTTON) {
+      return false;
+    }
+    const content = squash(all.length > MAX_BUTTON_TEXT ? entry.innerText || all.slice(0, MAX_BUTTON) : all);
+    const sends = text => stepsOf(text).includes("send");
+    if (content && !sends(content) && !entry.matches(LABELLED) && !entry.querySelector(LABELLED)) {
+      return false; // The most common case by far, so make it quick.
+    }
+    return (isButton || (content.length <= MAX_BUTTON_TEXT && !entry.matches(CHOICES))) &&
+      this.#labelsOf(entry, content).some(text => sends(squash(text ?? ""))) && entry.checkVisibility();
   }
 
   #defaultButton(form) {
@@ -1054,14 +1284,20 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (isChoice && !harmless.includes(key)) {
       throw new PageError("Use form_input to choose something here.");
     }
-    const button = this.#pressedBy(key, field) ?? (key === "Enter" && !modifiers.shiftKey ? this.#sendButtonFor(field) : null);
+    // Some pages also send with Shift+Enter. To start a new line, there is #breakLine.
+    const { button, reason } = key === "Enter" ? this.#enterIn(field) : { button: this.#pressedBy(key, field) };
     if (button) {
       this.#checkViewer(button);
     }
     const chosen = ["Enter", " "].includes(key) && field?.getAttribute("aria-activedescendant");
     const option = chosen && field.getRootNode().getElementById?.(chosen);
-    const usedConsent = !!(button || option) && this.#useConsent(button ?? option, [option?.textContent]);
+    const pressed = button ?? option;
+    const usedConsent = this.#agreeTo((pressed && this.#consequencesOf(pressed, [option?.textContent])) ?? reason, pressed ?? field);
     this.#hasActed = true;
+    this.#typedAt = key === "Enter" ? this.#typedAt : ChromeUtils.now();
+    if (isEditable(field) && !this.#messageFields.has(field)) {
+      this.#messageName(field);
+    }
     const name = [...key].length > 1 ? `KEY_${key}` : key;
     const isPress = !Object.keys(modifiers).length && field?.matches(key === "Enter" ? KEY_BUTTONS : key === " " ? `${KEY_BUTTONS}, ${KEY_BOXES}` : "no-key");
     const reacted = this.#watchKey();
@@ -1086,7 +1322,24 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     };
   }
 
-  #type({ ref, text, replace, submit }) {
+  /** Starts a new line in a chat without the Enter key, which could send the text. */
+  #breakLine(field) {
+    if (this.#focused !== field || holdsSecret(field)) {
+      throw new PageError("The focus has moved to something else while the text was typed. Look at the page.");
+    }
+    this.#hasActed = true;
+    this.#typedAt = ChromeUtils.now();
+    this.document.execCommand("insertLineBreak");
+  }
+
+  /** How long to wait before Enter, because a button for sending could still appear next to the new text. */
+  #timeToShowButton(field) {
+    const { button, isSending } = this.#enterIn(field);
+    return button || isSending || !this.#canHoldMessage(field) ? 0 : Math.max(0, this.#typedAt + SHOW_BUTTON - ChromeUtils.now());
+  }
+
+  /** This can return the `rest` that is still to be typed after some time. It then comes back with `again`. */
+  #type({ ref, text, replace, submit, again }) {
     if (ref) {
       this.#focus(this.#element(ref));
     } else {
@@ -1107,10 +1360,9 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     }
     this.#pointAt(field);
     const lines = text.replace(/\r\n?/g, "\n");
-    const sendButton = this.#pressedBy("Enter", field) ? null : this.#sendButtonFor(field);
-    if (submit || (lines.includes("\n") && !sendButton)) {
-      const button = this.#pressedBy("Enter", field) ?? sendButton;
-      const reason = button && this.#consequencesOf(button);
+    const { button, isSending, reason } = this.#enterIn(field);
+    const isChat = isSending && field.localName !== "input"; // There, Enter always does more than start a new line.
+    if (!again && (submit || (lines.includes("\n") && !isChat))) {
       if (reason && reason.label !== this.#agreed) {
         throw new ConsentNeeded(reason); // Before the text is typed, so that the user is asked first.
       }
@@ -1123,9 +1375,21 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       }
       this.#press("Backspace");
     }
-    for (const character of lines) {
-      // In a chat, Enter alone would send the first line.
-      this.#press(character === "\n" ? "Enter" : character === "\t" ? "Tab" : character, character === "\n" && sendButton ? { shiftKey: true } : {});
+    const characters = [...lines];
+    for (const [i, character] of characters.entries()) {
+      const wait = character === "\n" && !again && this.#timeToShowButton(field);
+      if (wait) {
+        return { wait, rest: ["type", { text: characters.slice(i).join(""), submit, again: true }] };
+      }
+      if (character === "\n" && isChat) {
+        this.#breakLine(field);
+      } else {
+        this.#press({ "\n": "Enter", "\t": "Tab" }[character] ?? character);
+      }
+    }
+    if (submit && lines && (again || !(button || isSending))) {
+      // As if Claude had asked for the key, so that a late yes also counts when it asks for it again.
+      return { wait: this.#timeToShowButton(field), rest: ["key", { keys: "Enter" }] };
     }
     if (submit) {
       this.#press("Enter");
@@ -1161,7 +1425,8 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     }
   }
 
-  #key({ keys, repeat = 1 }) {
+  #key(data) {
+    const { keys, repeat = 1 } = data;
     const frame = this.#focusedFrame();
     if (frame) {
       return frame;
@@ -1176,6 +1441,10 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     }
     if (modifiers.altKey && key.length === 1) {
       throw new PageError("Shortcuts with alt can press buttons of the page. Use click instead.");
+    }
+    const wait = key === "Enter" && this.#timeToShowButton(this.#focused);
+    if (wait) {
+      return { wait, rest: ["key", { keys, repeat: data.repeat }] }; // Just as it came, so that a late yes still fits.
     }
     this.#pointAt(this.#focused);
     for (let i = 0; i < repeat; i++) {
@@ -1268,6 +1537,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     if (plainInput || element.localName === "textarea") {
       element.focus({ preventScroll: true });
       element.setUserInput(String(value));
+      this.#typedAt = ChromeUtils.now();
       element.dispatchEvent(new this.#win.Event("change", { bubbles: true }));
       return { done: true, now: shorten(squash(element.value), MAX_VALUE) };
     }
@@ -1324,6 +1594,13 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     this.#notify(field, this.#notices.secret);
   }
 
+  /** The buttons that were held back since the last time. */
+  #takeStopped() {
+    const labels = [...this.#stopped];
+    this.#stopped.clear();
+    return labels;
+  }
+
   /** Tells the user on the page why something did not work. */
   #notify(element, text) {
     if (text && element.isConnected) {
@@ -1342,6 +1619,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     this.#expectScript();
     this.#stopped.clear();
     this.#lastReal = -Infinity;
+    this.#lastAgreed = null;
     const logs = [];
     const { promise, resolve } = Promise.withResolvers();
     const giveUp = () => resolve({ error: `The script did not end within ${seconds} seconds.` });
@@ -1364,7 +1642,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
       }
       return {
         done: true, value: value && hide(value), error: error && hide(error), logs: logs.splice(0).map(hide),
-        stopped: [...this.#stopped],
+        stopped: this.#takeStopped(),
       };
     } finally {
       this.#hasScript = false;
@@ -1389,8 +1667,8 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     const target = event.composedTarget ?? event.target;
     const element = target?.nodeType === 3 ? target.parentElement : target;
     if (event.isTrusted && event.type !== "submit") {
-      // What the page does in answer to a real click may pass, but not if Claude made a click without agreement.
-      this.#lastReal = !this.#isActing || this.#agreed ? ChromeUtils.now() : this.#lastReal;
+      // What the page does in answer to a click of the user may pass. If Claude clicks, that takes their agreement.
+      this.#lastReal = this.#isActing ? this.#lastReal : ChromeUtils.now();
       return;
     }
     const isAnswer = ChromeUtils.now() - this.#lastReal < (this.#hasScript ? REACTION_TIME_IN_SCRIPT : REACTION_TIME);
@@ -1400,7 +1678,7 @@ export class ZenBridgePageChild extends JSWindowActorChild {
     const button = event.type === "submit" ? event.submitter ?? this.#defaultButton(element) : element;
     const reason = button && PRESS_EVENTS.includes(event.type) && this.#consequencesOf(button);
     // Many pages send forms by themselves now and then, so that only counts while the script runs.
-    if (reason && (reason.kind === "press" || this.#hasScript)) {
+    if (reason && (reason.kind !== "send" || this.#hasScript) && !this.#isAgreed(event, button, reason)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       this.#stopped.add(reason.label);
@@ -1466,6 +1744,12 @@ const SCRIPT_TOOLS = `
   };
 `;
 
+/** Pages that are strict XML write the names of their elements in small letters. What only has the same name in SVG stays small. */
+function tagOf(element) {
+  const { tagName } = element;
+  return tagName < "a" || element.namespaceURI !== "http://www.w3.org/1999/xhtml" ? tagName : tagName.toUpperCase();
+}
+
 const FIELDS = "input, textarea, [contenteditable]";
 /** True for secret fields, and for editors with a secret part. */
 const holdsSecret = field => isSecret(field) ||
@@ -1477,6 +1761,42 @@ const KEY_BOXES = "input:is([type=checkbox], [type=radio])";
 /** The next element outwards as it is drawn, across components. */
 const above = node => node.openOrClosedAssignedSlot ?? node.parentNode ?? node.host;
 const NO_TEXT = ["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color", "hidden"];
+
+const LINKS = "a:not([role=button])";
+/** Some frameworks turn a click on such a link into a form that is sent. */
+const SENDING_LINKS = ["data-method", "data-turbo-method"].map(name => `[${name}]:not([${name}=get i])`).join(", ");
+/** On such a link, a word like Delete is more than the name of a page. */
+const DELETING_ADDRESS = /(?<![a-z])(delete|destroy|remove|trash|löschen)(?![a-z])/i;
+const LABELLED = "[aria-label], [aria-labelledby], [title], [alt], [value], svg title";
+
+/** Links that lead nowhere are used as buttons. Others have an address, but send or delete something there. */
+function hasAddress(link) {
+  if (!link?.matches(LINKS) || link.protocol === "javascript:" || link.matches(SENDING_LINKS)) {
+    return false;
+  }
+  const address = (link.getAttribute("href") ?? link.getAttribute("xlink:href") ?? "").trim();
+  return !["", "#", "#!"].includes(address) && !DELETING_ADDRESS.test(address);
+}
+
+const ICONS = {
+  Send: /(?<![a-z])(btn|button|icon|message|msg|chat)?(send|senden|absenden|publish|paper ?plane)(btn|button|icon|message|msg)?(?![a-z])/i,
+  Delete: /(?<![a-z])(btn|button|icon)?(delete|trash|garbage|dustbin|löschen)(can|btn|button|icon)?(?![a-z])/i,
+};
+
+/** Finds names such as fa-paper-plane or deleteButton in a button that has no other name. */
+function iconIn(button, isPart) {
+  const parts = [button, ...button.querySelectorAll("*")].slice(0, 20).filter(isPart);
+  const values = parts.flatMap(part => [...part.attributes].filter(({ name }) => /^(id|name|class|href|xlink:href|data-.*)$/.test(name)))
+    .flatMap(({ value }) => value.slice(0, 2000).split(/\s+/));
+  const wordsOf = value => value.replace(/([a-z\d])(?=[A-Z])/g, "$1 ").replace(/[^\p{L}]+/gu, " ");
+  for (const [name, icon] of Object.entries(ICONS)) {
+    const found = values.find(value => icon.test(wordsOf(value)));
+    if (found) {
+      return `${name} (${squash(found).slice(0, 30)})`;
+    }
+  }
+  return "";
+}
 
 const isSearch = form => !!form && (form.matches("[role=search]") || !!form.querySelector("input[type=search]"));
 
@@ -1515,6 +1835,25 @@ function parseKeys(keys) {
     throw new PageError(`Unknown key: ${last || keys}`);
   }
   return { key, modifiers };
+}
+
+/** If this part of an element is in a button of its own, returns that button. */
+function innerButton(part, outer, buttons = buttonsIn(outer)) {
+  for (let node = part; node && node !== outer; node = above(node)) {
+    if (node.nodeType === 1 && node.matches(buttons)) {
+      return contains(outer, node) ? node : null;
+    }
+  }
+  return null;
+}
+
+/** What counts as a button of its own inside of this one. In a real button, pieces with a listener are only parts of it. */
+function buttonsIn(outer) {
+  if (outer.matches(MENU_ITEM)) {
+    return ":not(*)";
+  }
+  const real = `${CONTROLS}, a[href]`;
+  return outer.matches(real) ? real : `${real}, [onclick]`;
 }
 
 /** Like Node.contains, but across shadow trees. */

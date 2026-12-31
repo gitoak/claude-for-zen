@@ -24,7 +24,15 @@ class PageTests(PageCase):
     def test_outline_filters(self):
         self.assertNotIn("bold", self.outline(interactive=True))
         self.assertIn("Gift wrap", self.outline(query="gift"))
-        self.assertIn("more characters", self.outline(max_chars=500))
+
+    def test_outline_in_parts(self):
+        whole, parts, offset = self.outline(), "", 0
+        while offset is not None:
+            text, more, rest = self.outline(offset=offset, max_chars=500).partition("\n\n(")
+            parts += text.split("\n\n", 1)[1] if parts else text
+            offset = int(re.search(r"continue with offset (\d+)", rest)[1]) if more else None
+        self.assertEqual(parts, whole)
+        self.assertIn("Nothing more", self.outline(offset=100000))
 
     def test_text(self):
         text = self.zen.ok("page_text", tab=self.tab)

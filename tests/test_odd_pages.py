@@ -1,9 +1,10 @@
 """Pages that are slow, broken, very large, or not HTML at all."""
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import odd_pages
-from harness import ZenSession, wait_for
+from harness import ZenSession, at_once, wait_for
 
 
 class OddPageTests(unittest.TestCase):
@@ -42,6 +43,39 @@ class OddPageTests(unittest.TestCase):
                 self.assertIn(expected, self.text(tab))
                 self.zen.ok("read_page", tab=tab)
                 self.zen.ok("screenshot", tab=tab)
+
+    def test_viewer_that_starts_late(self):
+        tab, _ = self.open("/doc.pdf")
+        self.assertIn("Text inside a PDF", self.text(tab))
+        self.zen.in_page(tab, """window => {
+            const page = window.wrappedJSObject, viewer = page.PDFViewerApplication;
+            page.PDFViewerApplication = undefined;
+            window.setTimeout(() => { page.PDFViewerApplication = viewer; }, 1000);
+        }""")
+        self.assertIn("Text inside a PDF", self.text(tab))
+
+    def test_drawings(self):
+        """What is drawn can have the names of fields and links, but be none."""
+        tab, _ = self.open("/svg-link")
+        page = self.zen.ok("read_page", tab=tab)
+        self.assertIn('link "Drawn link"', page)
+        self.assertNotRegex(page, '- (combobox|textbox|button|link "No)')
+
+    def test_strict_xml(self):
+        """There, the names of elements are written in small letters."""
+        tab, _ = self.open("/strict")
+        page = self.zen.ok("read_page", tab=tab)
+        for expected in ('heading 1 "Strict page"', 'textbox "Name"', 'combobox "Pick"', 'checkbox "Box"', 'button "Go"', 'link "Go on"'):
+            self.assertIn(expected, page)
+        self.assertRegex(page, r'password field "Word" \[\w+\] secret filled')
+        self.assertIn("one\ntwo", self.text(tab))
+        self.zen.ok("type", tab=tab, find="Name", text="Jane")
+        self.zen.ok("form_input", tab=tab, find="Pick", value="Two")
+        self.assertIn("pressed by Jane", self.zen.ok("click", tab=tab, find='button "Go"')["page"])
+        _, success, _ = self.zen.call_and_answer("cancel", "click", tab=tab, find="Delete account")
+        self.assertFalse(success)
+        self.assertNotIn("hunter2", page + self.text(tab))
+        self.assertTrue(self.zen.ok("click", tab=tab, find="Go on")["url"].endswith("/second"))
 
     def test_downloads_and_empty_answers(self):
         for path in ("/file.zip", "/empty"):
@@ -89,6 +123,66 @@ class OddPageTests(unittest.TestCase):
         self.assertTrue(info["still_loading"])
         self.assertIn("Endless page", self.text(tab))
         self.assertQuick(8)
+
+    def test_pages_that_arrive_in_parts(self):
+        links, _ = self.open("/links")
+        self.assertNotIn("opened_tabs", self.zen.ok("click", tab=links, find="Open and close"))
+        for tool in ("page_text", "read_page"):
+            [opened] = self.zen.ok("click", tab=links, find="In parts")["opened_tabs"]
+            self.addCleanup(self.zen.call, "tab_close", tabs=[opened["id"]])
+            self.assertTrue(opened["url"].endswith("/parts") or opened["url"] == "about:blank", opened)
+            self.assertTrue(opened["still_loading"], opened)
+            self.assertIn("The rest", self.zen.ok(tool, tab=opened["id"]))
+        self.assertQuick()
+
+    def test_tabs_that_get_their_address_later(self):
+        links, _ = self.open("/links")
+        [opened] = self.zen.ok("click", tab=links, find="Address later")["opened_tabs"]
+        self.addCleanup(self.zen.call, "tab_close", tabs=[opened["id"]])
+        self.assertTrue(opened["url"].endswith("/second"), opened)
+        self.assertIn("Second page", self.text(opened["id"]))
+        [empty] = self.zen.ok("click", tab=links, find="Empty tab")["opened_tabs"]
+        self.addCleanup(self.zen.call, "tab_close", tabs=[empty["id"]])
+        self.assertIn("only http", self.zen.error("page_text", tab=empty["id"]))
+        self.assertQuick(8)
+
+    def test_page_that_the_user_closes_meanwhile(self):
+        """The page that opened it stays, and with it the process that both share."""
+        links, _ = self.open("/links")
+        for name, tool, params, expected in (("Script tab", "wait_for", {"text": "Not there", "seconds": 5}, "There is no tab"),
+                                             ("Restless tab", "click", {"find": "Press me"}, "'closed'")):
+            tab = self.zen.ok("click", tab=links, find=name)["opened_tabs"][0]["id"]
+            [_, message], _ = at_once(
+                lambda: self.zen.call(tool, tab=tab, **params),
+                lambda: time.sleep(0.4) or self.zen.bridge("gBrowser.removeTab(bridge.tabs.find(arguments[0]))", tab),
+            )
+            self.assertIn(expected, str(message))
+        time.sleep(0.8)  # Until everything that was still waiting in the pages has run.
+        self.assertEqual(self.zen.own_errors(), [])
+        self.assertQuick(8)
+
+    def test_crash_while_loading(self):
+        """Only the message about a crash is sent here. Zen then drops the page, and nothing tells that the load has ended."""
+        tab, _ = self.open("/slow")
+        with ThreadPoolExecutor() as pool:
+            call = pool.submit(self.zen.ok, "navigate", tab=tab, to="reload")
+            time.sleep(0.7)
+            self.zen.bridge("""
+                const event = new FrameCrashedEvent("oop-browser-crashed", { bubbles: true, isTopFrame: true });
+                bridge.tabs.find(arguments[0]).linkedBrowser.dispatchEvent(event);
+            """, tab)
+            self.assertTrue(call.result()["url"].endswith("/slow"), call.result())
+        self.assertIn("Slow page", self.text(tab))
+        self.assertQuick(12)
+
+    def test_page_that_never_ends(self):
+        tab, info = self.open("/stream")
+        self.assertTrue(info["still_loading"])
+        self.assertQuick(9)
+        self.start = time.time()
+        self.assertIn("Line 3", self.text(tab))
+        self.assertEqual(self.zen.ok("click", tab=tab, find="Press me")["title"], "pressed")
+        self.assertQuick(4)
 
     def test_large_and_deep_pages(self):
         tab, info = self.open("/big")
@@ -155,6 +249,7 @@ class OddPageTests(unittest.TestCase):
         self.assertEqual(self.zen.ok("form_input", tab=tab, find="Agree to news", value=False)["value"], "not checked")
         self.assertIn("found", self.zen.ok("click", tab=tab, find="Far down")["page"])
         self.assertIn("bottom ok", self.zen.ok("click", tab=tab, find="At the bottom")["page"])
+        self.assertIn("old link ok", self.zen.ok("click", tab=tab, find='clickable "Without address"')["page"])
 
     def test_points_with_zoom(self):
         tab, _ = self.open("/zoom")

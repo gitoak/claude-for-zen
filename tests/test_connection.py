@@ -183,16 +183,43 @@ class ConnectionTests(unittest.TestCase):
         self.zen.bridge(unload, tab)
         [entry] = [t for w in self.zen.ok("tabs_list")["workspaces"] for t in w["tabs"] if t["id"] == tab]
         self.assertTrue(entry["unloaded"])
+        self.assertFalse(self.zen.bridge(f"{find} return !!tab.linkedPanel", tab), "The list has loaded the tab.")
         self.assertIn("tab_select", self.zen.error("page_text", tab=tab))
         self.zen.ok("tab_select", tab=tab)
         self.assertIn("Order form", self.zen.ok("page_text", tab=tab))
         pid = self.zen.bridge(f"{find} return tab.linkedBrowser.browsingContext.currentWindowGlobal.osPid", tab)
         os.kill(pid, signal.SIGKILL)
-        wait_for(lambda: not self.zen.call("page_text", tab=tab)[0], 5, "the page to crash")
+        wait_for(lambda: "has crashed" in str(self.zen.call("page_text", tab=tab)), 5, "the page to crash")
+        self.assertIn("has crashed", self.zen.ok("tab_select", tab=tab)["failed"])
+        self.assertIn("has crashed", self.zen.error("page_text", tab=tab))
         self.assertIn("workspaces", self.zen.ok("tabs_list"))
         self.zen.ok("navigate", tab=tab, to=self.page)
         self.assertIn("Order form", self.zen.ok("page_text", tab=tab))
         self.zen.ok("tab_close", tabs=[tab])
+
+    def test_unloaded_tab_that_another_agent_covers(self):
+        """Zen only loads a tab that is in front. If something else comes to the front first, that never happens."""
+        for times, is_there, has_crashed in ((1, True, False), (9, False, False), (9, False, True)):
+            tab = self.zen.ok("tab_open", url=self.page)["id"]
+            self.zen.bridge("""
+                const [number, times, hasCrashed] = arguments;
+                const tab = bridge.tabs.find(number);
+                const { bringToFront } = Object.getPrototypeOf(bridge.pages);
+                let left = times;
+                bridge.pages.bringToFront = (...args) => (left-- > 0 ? Promise.resolve() : bringToFront.apply(bridge.pages, args));
+                if (hasCrashed) { // Only the message about it, after which Zen unloads the tab in another way.
+                  tab.linkedBrowser.dispatchEvent(new FrameCrashedEvent("oop-browser-crashed", { bubbles: true, isTopFrame: true }));
+                  return null;
+                }
+                return gBrowser.prepareDiscardBrowser(tab).then(() => gBrowser.discardBrowser(tab, true));
+            """, tab, times, has_crashed)
+            start = time.time()
+            entry = self.zen.ok("tab_select", tab=tab)
+            self.assertLess(time.time() - start, 5)
+            self.zen.bridge("delete bridge.pages.bringToFront")
+            self.assertEqual("unloaded" not in entry, is_there, entry)
+            self.assertEqual(self.zen.call("page_text", tab=tab)[0], is_there)
+            self.zen.ok("tab_close", tabs=[tab])
 
     def test_second_window(self):
         self.zen.chrome("OpenBrowserWindow()")

@@ -5,7 +5,8 @@
 import { AddonManager } from "resource://gre/modules/AddonManager.sys.mjs";
 
 const ALLOWED_PREF = "extensions.zenBridge.allowedAddons";
-const TYPES = ["extension", "theme", "locale"];
+/** What the setting is about. Language packs have a setting of their own, which stays on. */
+const TYPES = ["extension", "theme", "dictionary"];
 
 const isSigned = addon =>
   !TYPES.includes(addon.type) || addon.signedState === undefined || addon.signedState > AddonManager.SIGNEDSTATE_MISSING;
@@ -16,15 +17,16 @@ export class AddonGuard {
   #own;
   #onBlocked;
   #listener = {
-    /** Zen stops an installation if one listener returns false. */
+    /** Zen stops an installation if one listener returns false, but goes on after an error. */
     onInstallStarted: install => {
-      const { addon } = install;
-      // Only a file on this computer can replace Zen Bridge itself. A website could offer something else by its name.
-      const isUpdate = addon.id === this.#own && install.sourceURI?.schemeIs("file");
-      if (isUpdate || (addon.id !== this.#own && this.#isFine(addon))) {
-        return true;
+      try {
+        if (this.#mayInstall(install)) {
+          return true;
+        }
+        this.#note(install.addon);
+      } catch (error) {
+        console.error(error);
       }
-      this.#note(addon);
       return false;
     },
     onEnabled: addon => this.#check(addon),
@@ -52,6 +54,17 @@ export class AddonGuard {
     } catch {
       return [];
     }
+  }
+
+  /**
+   * Zen Bridge, and what the user has allowed, only comes from a file on this computer.
+   * A website could offer something else by the same name.
+   */
+  #mayInstall({ addon, sourceURI }) {
+    if (addon.id === this.#own || (this.#allowed.includes(addon.id) && !isSigned(addon))) {
+      return !!sourceURI?.schemeIs("file");
+    }
+    return this.#isFine(addon);
   }
 
   /** Extensions that developers load by hand only last until Zen closes. Zen always lets them do that. */
